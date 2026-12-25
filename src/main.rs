@@ -381,7 +381,10 @@ mod platform {
             let gc = XCreateGC(d, w, 0, null_mut());
             let mut design = super::ui::render();
             let mut _selected: Option<std::path::PathBuf> = None;
-            let mut _target: Option<std::path::PathBuf> = None;
+            let mut disks = Vec::new();
+            let mut target: Option<usize> = None;
+            let mut expanded = false;
+            let mut offset: usize = 0;
             XMapWindow(d, w);
             loop {
                 let mut event = Event { data: [0; 24] };
@@ -410,19 +413,48 @@ mod platform {
                             &mut depth_out,
                         );
                         let scale = (width as f64 / 1200.0).min(height as f64 / 760.0);
-                        if button.button == 1 && scale > 0.0 {
+                        if scale > 0.0 {
                             let px =
                                 (button.x as f64 - (width as f64 - 1200.0 * scale) / 2.0) / scale;
                             let py =
                                 (button.y as f64 - (height as f64 - 760.0 * scale) / 2.0) / scale;
-                            if (506.0..694.0).contains(&px) && (502.0..551.0).contains(&py) {
+                            if button.button == 1
+                                && (506.0..694.0).contains(&px)
+                                && (502.0..551.0).contains(&py)
+                                && !expanded
+                            {
                                 if let Some(path) = super::chooser::open() {
                                     _selected = Some(path);
-                                    _target = super::chooser::select_target();
-                                    design = super::ui::render_selected(_target.is_some());
-                                    // Request a repaint after the dialog closes.
-                                    XClearArea(d, w, 0, 0, 0, 0, 1);
+                                    disks = super::chooser::devices();
+                                    target = None;
+                                    offset = 0;
                                 }
+                            } else if button.button == 1
+                                && (480.0..980.0).contains(&px)
+                                && (651.0..699.0).contains(&py)
+                                && _selected.is_some()
+                            {
+                                expanded = !expanded;
+                            } else if expanded && (button.button == 4 || button.button == 5) {
+                                if button.button == 4 {
+                                    offset = offset.saturating_sub(1);
+                                } else {
+                                    offset = (offset + 1).min(disks.len().saturating_sub(6));
+                                }
+                            } else if expanded && button.button == 1 {
+                                let count = disks.len().saturating_sub(offset).min(6);
+                                let top = 645.0 - count.max(1) as f64 * 38.0;
+                                if (480.0..980.0).contains(&px) && py >= top && py < 645.0 {
+                                    let index = offset + ((py - top) / 38.0) as usize;
+                                    if index < disks.len() {
+                                        target = Some(index);
+                                    }
+                                }
+                                expanded = false;
+                            }
+                            if _selected.is_some() {
+                                design = super::ui::render_home(&disks, target, expanded, offset);
+                                XClearArea(d, w, 0, 0, 0, 0, 1);
                             }
                         }
                     }
@@ -501,11 +533,6 @@ mod platform {
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 fn main() {
-    #[cfg(target_os = "linux")]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--target-chooser")) {
-        chooser::run_target_dialog();
-        return;
-    }
     #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--file-chooser")) {
         chooser::run_dialog();

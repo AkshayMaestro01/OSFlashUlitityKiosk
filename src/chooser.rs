@@ -163,17 +163,6 @@ pub fn run_dialog() {
     }
 }
 
-pub fn select_target() -> Option<PathBuf> {
-    let result = std::process::Command::new(std::env::current_exe().ok()?)
-        .arg("--target-chooser")
-        .output()
-        .ok()?;
-    if !result.status.success() || result.stdout.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(OsString::from_vec(result.stdout)))
-}
-
 fn decode_field(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut decoded = Vec::new();
@@ -194,7 +183,7 @@ fn decode_field(value: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-fn devices() -> Vec<(String, String)> {
+pub fn devices() -> Vec<(String, String)> {
     let Ok(output) = std::process::Command::new("lsblk")
         .args([
             "--bytes",
@@ -222,7 +211,7 @@ fn devices() -> Vec<(String, String)> {
                 }
             }
             let kind = fields.get("TYPE")?;
-            if kind != "disk" && kind != "part" {
+            if kind != "disk" {
                 return None;
             }
             let name = fields.get("NAME")?.clone();
@@ -230,9 +219,8 @@ fn devices() -> Vec<(String, String)> {
             let model = fields.get("MODEL").map(String::as_str).unwrap_or("").trim();
             let label = fields.get("LABEL").map(String::as_str).unwrap_or("").trim();
             let description = format!(
-                "{}   |   {}   |   {:.2} GiB   |   {}{}",
+                "{} | {:.2} GiB | {}{}",
                 name,
-                kind,
                 size as f64 / 1_073_741_824.0,
                 model,
                 if label.is_empty() {
@@ -244,116 +232,4 @@ fn devices() -> Vec<(String, String)> {
             Some((name, description))
         })
         .collect()
-}
-
-pub fn run_target_dialog() {
-    let devices = devices();
-    unsafe {
-        let lib = dlopen(c"libgtk-3.so.0".as_ptr(), 2);
-        if lib.is_null() {
-            eprintln!("GTK 3 is required.");
-            return;
-        }
-        macro_rules! symbol {
-            ($name:literal, $ty:ty) => {{
-                let p = dlsym(lib, concat!($name, "\0").as_ptr().cast());
-                if p.is_null() {
-                    eprintln!("Missing GTK function {}", $name);
-                    return;
-                }
-                std::mem::transmute::<*mut c_void, $ty>(p)
-            }};
-        }
-        let init = symbol!(
-            "gtk_init_check",
-            unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char) -> c_int
-        );
-        let create = symbol!("gtk_dialog_new", unsafe extern "C" fn() -> *mut c_void);
-        let title = symbol!(
-            "gtk_window_set_title",
-            unsafe extern "C" fn(*mut c_void, *const c_char)
-        );
-        let button = symbol!(
-            "gtk_dialog_add_button",
-            unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> *mut c_void
-        );
-        let content = symbol!(
-            "gtk_dialog_get_content_area",
-            unsafe extern "C" fn(*mut c_void) -> *mut c_void
-        );
-        let combo = symbol!(
-            "gtk_combo_box_text_new",
-            unsafe extern "C" fn() -> *mut c_void
-        );
-        let append = symbol!(
-            "gtk_combo_box_text_append_text",
-            unsafe extern "C" fn(*mut c_void, *const c_char)
-        );
-        let active = symbol!(
-            "gtk_combo_box_set_active",
-            unsafe extern "C" fn(*mut c_void, c_int)
-        );
-        let get_active = symbol!(
-            "gtk_combo_box_get_active",
-            unsafe extern "C" fn(*mut c_void) -> c_int
-        );
-        let label = symbol!(
-            "gtk_label_new",
-            unsafe extern "C" fn(*const c_char) -> *mut c_void
-        );
-        let pack = symbol!(
-            "gtk_box_pack_start",
-            unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, c_int, u32)
-        );
-        let fullscreen = symbol!("gtk_window_fullscreen", unsafe extern "C" fn(*mut c_void));
-        let show = symbol!("gtk_widget_show_all", unsafe extern "C" fn(*mut c_void));
-        let run = symbol!("gtk_dialog_run", unsafe extern "C" fn(*mut c_void) -> c_int);
-        let destroy = symbol!("gtk_widget_destroy", unsafe extern "C" fn(*mut c_void));
-        if init(null_mut(), null_mut()) == 0 {
-            return;
-        }
-        let dialog = create();
-        title(dialog, c"Select target drive".as_ptr());
-        button(dialog, c"Cancel".as_ptr(), -6);
-        button(dialog, c"Select target".as_ptr(), -3);
-        let area = content(dialog);
-        pack(
-            area,
-            label(c"Select a target drive or partition".as_ptr()),
-            0,
-            0,
-            24,
-        );
-        pack(
-            area,
-            label(c"Devices are shown for inspection. No disk writes are performed.".as_ptr()),
-            0,
-            0,
-            12,
-        );
-        let list = combo();
-        for (_, description) in &devices {
-            if let Ok(text) = std::ffi::CString::new(description.as_str()) {
-                append(list, text.as_ptr());
-            }
-        }
-        active(list, -1);
-        pack(area, list, 0, 0, 24);
-        fullscreen(dialog);
-        show(dialog);
-        loop {
-            if run(dialog) != -3 {
-                break;
-            }
-            let index = get_active(list);
-            if index >= 0 {
-                if let Some((path, _)) = devices.get(index as usize) {
-                    use std::io::Write;
-                    let _ = std::io::stdout().write_all(path.as_bytes());
-                    break;
-                }
-            }
-        }
-        destroy(dialog);
-    }
 }

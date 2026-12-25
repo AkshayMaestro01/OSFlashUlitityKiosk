@@ -150,6 +150,30 @@ impl Canvas {
         }
     }
 
+    fn mono(&mut self, text: &str, x: i32, y: i32, color: u32, max_chars: usize) {
+        let atlas = include_bytes!("../assets/ascii.alpha");
+        let cw = u16::from_le_bytes([atlas[0], atlas[1]]) as usize;
+        let ch = u16::from_le_bytes([atlas[2], atlas[3]]) as usize;
+        for (index, byte) in text.bytes().take(max_chars).enumerate() {
+            let glyph = if (32..=126).contains(&byte) {
+                (byte - 32) as usize
+            } else {
+                31
+            };
+            for py in 0..ch {
+                for px in 0..cw {
+                    let alpha = atlas[4 + glyph * cw * ch + py * cw + px] as f32 / 255.0;
+                    self.pixel(
+                        x * SCALE as i32 + (index * cw + px) as i32,
+                        y * SCALE as i32 + py as i32,
+                        color,
+                        alpha,
+                    );
+                }
+            }
+        }
+    }
+
     fn dashed(&mut self, x: f32, y: f32, w: f32, h: f32) {
         let r = 13.0;
         for i in 0..((w - 2.0 * r) / 13.0) as i32 {
@@ -174,15 +198,26 @@ impl Canvas {
 }
 
 pub fn render() -> Vec<u32> {
-    render_state(false, false)
+    render_state(false, &[], None, false, 0)
 }
 
 #[cfg(target_os = "linux")]
-pub fn render_selected(target_selected: bool) -> Vec<u32> {
-    render_state(true, target_selected)
+pub fn render_home(
+    disks: &[(String, String)],
+    selected: Option<usize>,
+    expanded: bool,
+    offset: usize,
+) -> Vec<u32> {
+    render_state(true, disks, selected, expanded, offset)
 }
 
-fn render_state(selected: bool, target_selected: bool) -> Vec<u32> {
+fn render_state(
+    image_selected: bool,
+    disks: &[(String, String)],
+    selected: Option<usize>,
+    expanded: bool,
+    offset: usize,
+) -> Vec<u32> {
     let mut c = Canvas {
         pixels: vec![0; PIXEL_W * PIXEL_H],
     };
@@ -220,28 +255,56 @@ fn render_state(selected: bool, target_selected: bool) -> Vec<u32> {
         MUTED,
         true,
     );
-    c.line(448.0, 270.0, 752.0, 270.0, 2.5, 0x345a81);
-    c.line(448.0, 270.0, 709.0, 270.0, 2.5, BLUE);
-    c.rect(430.0, 252.0, 36.0, 36.0, 18.0, BLUE);
-    c.outline(734.0, 252.0, 36.0, 36.0, 18.0, 2.0, 0x527ba6, CARD);
+    c.line(360.0, 270.0, 840.0, 270.0, 2.5, 0x345a81);
+    c.line(
+        360.0,
+        270.0,
+        if selected.is_some() {
+            840.0
+        } else if image_selected {
+            600.0
+        } else {
+            360.0
+        },
+        270.0,
+        2.5,
+        BLUE,
+    );
+    c.rect(342.0, 252.0, 36.0, 36.0, 18.0, BLUE);
+    c.outline(582.0, 252.0, 36.0, 36.0, 18.0, 2.0, 0x527ba6, CARD);
+    c.outline(822.0, 252.0, 36.0, 36.0, 18.0, 2.0, 0x527ba6, CARD);
     c.text(
         include_bytes!("../assets/one.alpha"),
-        448,
+        360,
         260,
         0xffffff,
         true,
     );
-    c.text(include_bytes!("../assets/two.alpha"), 752, 260, WHITE, true);
+    c.text(include_bytes!("../assets/two.alpha"), 600, 260, WHITE, true);
+    c.text(
+        include_bytes!("../assets/three.alpha"),
+        840,
+        260,
+        WHITE,
+        true,
+    );
     c.text(
         include_bytes!("../assets/step1.alpha"),
-        448,
+        360,
         297,
         BLUE,
         true,
     );
     c.text(
-        include_bytes!("../assets/step2.alpha"),
-        752,
+        include_bytes!("../assets/choose.alpha"),
+        600,
+        297,
+        MUTED,
+        true,
+    );
+    c.text(
+        include_bytes!("../assets/flash.alpha"),
+        840,
         297,
         MUTED,
         true,
@@ -286,7 +349,7 @@ fn render_state(selected: bool, target_selected: bool) -> Vec<u32> {
     );
     c.line(219.0, 612.0, 981.0, 612.0, 1.2, 0x345575);
     c.text(
-        if selected {
+        if image_selected {
             include_bytes!("../assets/selected.alpha").as_slice()
         } else {
             include_bytes!("../assets/status.alpha").as_slice()
@@ -298,16 +361,45 @@ fn render_state(selected: bool, target_selected: bool) -> Vec<u32> {
     );
     c.disk(230.0, 682.0, 0.5, MUTED);
     c.text(
-        if target_selected {
-            include_bytes!("../assets/target-selected.alpha").as_slice()
-        } else {
-            include_bytes!("../assets/target.alpha").as_slice()
-        },
+        include_bytes!("../assets/disklabel.alpha"),
         249,
-        673,
+        674,
         MUTED,
         false,
     );
+    c.outline(480.0, 651.0, 500.0, 48.0, 8.0, 1.5, 0x396a98, 0x081b33);
+    let caption = selected
+        .and_then(|i| disks.get(i))
+        .map(|d| d.1.as_str())
+        .unwrap_or(if image_selected {
+            "Choose a disk"
+        } else {
+            "Select image first"
+        });
+    c.mono(
+        caption,
+        494,
+        662,
+        if image_selected { WHITE } else { MUTED },
+        40,
+    );
+    c.line(953.0, 671.0, 960.0, 678.0, 2.0, BLUE);
+    c.line(960.0, 678.0, 967.0, 671.0, 2.0, BLUE);
+    if expanded {
+        let count = disks.len().saturating_sub(offset).min(6);
+        let top = 645.0 - count.max(1) as f32 * 38.0;
+        c.outline(480.0, top, 500.0, 645.0 - top, 7.0, 1.5, 0x396a98, 0x102b49);
+        if count == 0 {
+            c.mono("No disks found", 494, top as i32 + 7, MUTED, 40);
+        }
+        for i in 0..count {
+            let y = top + i as f32 * 38.0;
+            if selected == Some(offset + i) {
+                c.rect(483.0, y + 2.0, 494.0, 34.0, 4.0, 0x174c78);
+            }
+            c.mono(&disks[offset + i].1, 494, y as i32 + 7, WHITE, 40);
+        }
+    }
     c.pixels
 }
 
