@@ -381,6 +381,7 @@ mod platform {
             let gc = XCreateGC(d, w, 0, null_mut());
             let mut design = super::ui::render();
             let mut _selected: Option<std::path::PathBuf> = None;
+            let mut _target: Option<std::path::PathBuf> = None;
             XMapWindow(d, w);
             loop {
                 let mut event = Event { data: [0; 24] };
@@ -417,7 +418,8 @@ mod platform {
                             if (506.0..694.0).contains(&px) && (502.0..551.0).contains(&py) {
                                 if let Some(path) = super::chooser::open() {
                                     _selected = Some(path);
-                                    design = super::ui::render_selected();
+                                    _target = super::chooser::select_target();
+                                    design = super::ui::render_selected(_target.is_some());
                                     // Request a repaint after the dialog closes.
                                     XClearArea(d, w, 0, 0, 0, 0, 1);
                                 }
@@ -499,6 +501,11 @@ mod platform {
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--target-chooser")) {
+        chooser::run_target_dialog();
+        return;
+    }
     #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--file-chooser")) {
         chooser::run_dialog();

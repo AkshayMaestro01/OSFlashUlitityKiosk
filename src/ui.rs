@@ -174,15 +174,15 @@ impl Canvas {
 }
 
 pub fn render() -> Vec<u32> {
-    render_state(false)
+    render_state(false, false)
 }
 
 #[cfg(target_os = "linux")]
-pub fn render_selected() -> Vec<u32> {
-    render_state(true)
+pub fn render_selected(target_selected: bool) -> Vec<u32> {
+    render_state(true, target_selected)
 }
 
-fn render_state(selected: bool) -> Vec<u32> {
+fn render_state(selected: bool, target_selected: bool) -> Vec<u32> {
     let mut c = Canvas {
         pixels: vec![0; PIXEL_W * PIXEL_H],
     };
@@ -298,7 +298,11 @@ fn render_state(selected: bool) -> Vec<u32> {
     );
     c.disk(230.0, 682.0, 0.5, MUTED);
     c.text(
-        include_bytes!("../assets/target.alpha"),
+        if target_selected {
+            include_bytes!("../assets/target-selected.alpha").as_slice()
+        } else {
+            include_bytes!("../assets/target.alpha").as_slice()
+        },
         249,
         673,
         MUTED,
