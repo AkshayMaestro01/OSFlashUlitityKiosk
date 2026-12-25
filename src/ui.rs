@@ -2,6 +2,10 @@ use std::f32::consts::PI;
 
 const W: usize = 1200;
 const H: usize = 760;
+// Render the design at 3x resolution before fitting it to the display.
+const SCALE: usize = 3;
+const PIXEL_W: usize = W * SCALE;
+const PIXEL_H: usize = H * SCALE;
 const WHITE: u32 = 0xeaf3ff;
 const MUTED: u32 = 0xa9bfd9;
 const BLUE: u32 = 0x16aaff;
@@ -23,13 +27,15 @@ fn blend(a: u32, b: u32, opacity: f32) -> u32 {
 
 impl Canvas {
     fn pixel(&mut self, x: i32, y: i32, color: u32, alpha: f32) {
-        if x >= 0 && y >= 0 && x < W as i32 && y < H as i32 && alpha > 0.0 {
-            let index = y as usize * W + x as usize;
+        if x >= 0 && y >= 0 && x < PIXEL_W as i32 && y < PIXEL_H as i32 && alpha > 0.0 {
+            let index = y as usize * PIXEL_W + x as usize;
             self.pixels[index] = blend(self.pixels[index], color, alpha);
         }
     }
 
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) {
+        let s = SCALE as f32;
+        let (x, y, w, h, radius) = (x * s, y * s, w * s, h * s, radius * s);
         let r = radius.min(w / 2.0).min(h / 2.0);
         for py in y.floor() as i32..(y + h).ceil() as i32 {
             for px in x.floor() as i32..(x + w).ceil() as i32 {
@@ -65,6 +71,8 @@ impl Canvas {
     }
 
     fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: u32) {
+        let s = SCALE as f32;
+        let (x1, y1, x2, y2, width) = (x1 * s, y1 * s, x2 * s, y2 * s, width * s);
         let (dx, dy) = (x2 - x1, y2 - y1);
         let length = dx * dx + dy * dy;
         let pad = width / 2.0 + 1.0;
@@ -131,6 +139,8 @@ impl Canvas {
     fn text(&mut self, sprite: &[u8], x: i32, y: i32, color: u32, centered: bool) {
         let w = u16::from_le_bytes([sprite[0], sprite[1]]) as i32;
         let h = u16::from_le_bytes([sprite[2], sprite[3]]) as i32;
+        let x = x * SCALE as i32;
+        let y = y * SCALE as i32;
         let left = if centered { x - w / 2 } else { x };
         for py in 0..h {
             for px in 0..w {
@@ -165,12 +175,13 @@ impl Canvas {
 
 pub fn render() -> Vec<u32> {
     let mut c = Canvas {
-        pixels: vec![0; W * H],
+        pixels: vec![0; PIXEL_W * PIXEL_H],
     };
-    for y in 0..H {
-        for x in 0..W {
-            let distance = ((x as f32 - 600.0) / 650.0).hypot((y as f32 - 340.0) / 420.0);
-            c.pixels[y * W + x] = blend(0x06162c, 0x07519b, (1.0 - distance).max(0.0) * 0.75);
+    for y in 0..PIXEL_H {
+        for x in 0..PIXEL_W {
+            let distance = ((x as f32 / SCALE as f32 - 600.0) / 650.0)
+                .hypot((y as f32 / SCALE as f32 - 340.0) / 420.0);
+            c.pixels[y * PIXEL_W + x] = blend(0x06162c, 0x07519b, (1.0 - distance).max(0.0) * 0.75);
         }
     }
     c.rect(0.0, 0.0, 1200.0, 56.0, 0.0, 0x0a1d36);
@@ -283,7 +294,30 @@ pub fn render() -> Vec<u32> {
     c.pixels
 }
 
-// Fit the design to the client area, preserving its proportions at any resolution.
+// Interpolate packed RGB pixels with an 8-bit fractional weight.
+fn mix(a: u32, b: u32, weight: u32) -> u32 {
+    let inv = 256 - weight;
+    let rb = (((a & 0x00ff00ff) * inv + (b & 0x00ff00ff) * weight) >> 8) & 0x00ff00ff;
+    let g = (((a & 0x0000ff00) * inv + (b & 0x0000ff00) * weight) >> 8) & 0x0000ff00;
+    rb | g
+}
+
+fn samples(source_len: usize, dest_len: usize) -> Vec<(usize, usize, u32)> {
+    (0..dest_len)
+        .map(|i| {
+            let pos = ((i as f64 + 0.5) * source_len as f64 / dest_len as f64 - 0.5)
+                .clamp(0.0, (source_len - 1) as f64);
+            let lo = pos as usize;
+            (
+                lo,
+                (lo + 1).min(source_len - 1),
+                ((pos - lo as f64) * 256.0) as u32,
+            )
+        })
+        .collect()
+}
+
+// Fit the high-resolution design to the client area using bilinear sampling.
 pub fn fit(source: &[u32], width: usize, height: usize) -> Vec<u32> {
     let mut output = vec![0x06162c; width * height];
     if width == 0 || height == 0 {
@@ -295,19 +329,22 @@ pub fn fit(source: &[u32], width: usize, height: usize) -> Vec<u32> {
     let (ox, oy) = ((width - dw) / 2, (height - dh) / 2);
     // Extend the outer background through the unused area on wide displays.
     for y in 0..height {
-        let sy = ((y.saturating_sub(oy) * H) / dh).min(H - 1);
+        let sy = ((y.saturating_sub(oy) * PIXEL_H) / dh).min(PIXEL_H - 1);
         for x in 0..width {
             output[y * width + x] = if x < ox {
-                source[sy * W]
+                source[sy * PIXEL_W]
             } else {
-                source[sy * W + W - 1]
+                source[sy * PIXEL_W + PIXEL_W - 1]
             };
         }
     }
-    for y in 0..dh {
-        let sy = y * H / dh;
-        for x in 0..dw {
-            output[(y + oy) * width + x + ox] = source[sy * W + x * W / dw];
+    let xs = samples(PIXEL_W, dw);
+    let ys = samples(PIXEL_H, dh);
+    for (y, &(y0, y1, wy)) in ys.iter().enumerate() {
+        for (x, &(x0, x1, wx)) in xs.iter().enumerate() {
+            let top = mix(source[y0 * PIXEL_W + x0], source[y0 * PIXEL_W + x1], wx);
+            let bottom = mix(source[y1 * PIXEL_W + x0], source[y1 * PIXEL_W + x1], wx);
+            output[(y + oy) * width + x + ox] = mix(top, bottom, wy);
         }
     }
     output

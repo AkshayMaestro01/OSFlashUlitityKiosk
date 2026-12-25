@@ -66,6 +66,7 @@ mod platform {
     }
     #[link(name = "user32")]
     extern "system" {
+        fn SetProcessDpiAwarenessContext(context: Handle) -> i32;
         fn RegisterClassW(class: *const WindowClass) -> u16;
         fn CreateWindowExW(
             ex: u32,
@@ -174,6 +175,8 @@ mod platform {
     }
     pub fn run() {
         unsafe {
+            // Render at the monitor's native pixel density on Windows 11.
+            SetProcessDpiAwarenessContext(-4isize as Handle);
             let instance = GetModuleHandleW(null());
             let name = wide("OsFlashUtilityWindow");
             let class = WindowClass {

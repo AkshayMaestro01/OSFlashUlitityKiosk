@@ -1,6 +1,7 @@
 from PIL import Image, ImageDraw, ImageFont
 from pathlib import Path
 import struct
+SCALE = 3  # Keep in sync with src/ui.rs.
 items = {
  'header': ('OS Flash Utility', 21, True),
  'title': ('OS Flash Utility', 42, True),
@@ -16,7 +17,7 @@ items = {
  'two': ('2', 19, True),
 }
 for name, (text, size, bold) in items.items():
- font = ImageFont.truetype('C:/Windows/Fonts/' + ('segoeuib.ttf' if bold else 'segoeui.ttf'), size)
+ font = ImageFont.truetype('C:/Windows/Fonts/' + ('segoeuib.ttf' if bold else 'segoeui.ttf'), size * SCALE)
  box = font.getbbox(text)
  im = Image.new('L', (box[2]-box[0]+2, box[3]-box[1]+2))
  ImageDraw.Draw(im).text((1-box[0], 1-box[1]), text, fill=255, font=font)
