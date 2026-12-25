@@ -1,14 +1,15 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-const WELCOME: &str = "Welcome to the world of OS Flashing Utility";
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod ui;
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::WELCOME;
+    use std::cell::OnceCell;
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
-
     type Handle = *mut c_void;
+    thread_local! { static DESIGN: OnceCell<Vec<u32>> = const { OnceCell::new() }; }
     #[repr(C)]
     struct Rect {
         left: i32,
@@ -49,6 +50,20 @@ mod platform {
         y: i32,
         private: u32,
     }
+    #[repr(C)]
+    struct BitmapHeader {
+        size: u32,
+        width: i32,
+        height: i32,
+        planes: u16,
+        bits: u16,
+        compression: u32,
+        image_size: u32,
+        xppm: i32,
+        yppm: i32,
+        used: u32,
+        important: u32,
+    }
     #[link(name = "user32")]
     extern "system" {
         fn RegisterClassW(class: *const WindowClass) -> u16;
@@ -75,38 +90,78 @@ mod platform {
         fn BeginPaint(hwnd: Handle, paint: *mut Paint) -> Handle;
         fn EndPaint(hwnd: Handle, paint: *const Paint) -> i32;
         fn GetClientRect(hwnd: Handle, rect: *mut Rect) -> i32;
-        fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
-        fn DrawTextW(dc: Handle, text: *const u16, len: i32, rect: *mut Rect, flags: u32) -> i32;
     }
     #[link(name = "gdi32")]
     extern "system" {
-        fn CreateSolidBrush(color: u32) -> Handle;
-        fn DeleteObject(object: Handle) -> i32;
-        fn SetTextColor(dc: Handle, color: u32) -> u32;
-        fn SetBkMode(dc: Handle, mode: i32) -> i32;
+        fn StretchDIBits(
+            dc: Handle,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            sx: i32,
+            sy: i32,
+            sw: i32,
+            sh: i32,
+            bits: *const c_void,
+            info: *const BitmapHeader,
+            usage: u32,
+            rop: u32,
+        ) -> i32;
     }
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(name: *const u16) -> Handle;
     }
-
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
     }
     unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -> isize {
         match msg {
-            0x000F => {
+            0x0014 => 1, // Background is painted with the frame.
+            0x000f => {
                 let mut paint: Paint = std::mem::zeroed();
                 let dc = BeginPaint(hwnd, &mut paint);
                 let mut rect: Rect = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rect);
-                let brush = CreateSolidBrush(0x241914);
-                FillRect(dc, &rect, brush);
-                DeleteObject(brush);
-                SetTextColor(dc, 0xFAF0EB);
-                SetBkMode(dc, 1);
-                let text = wide(WELCOME);
-                DrawTextW(dc, text.as_ptr(), -1, &mut rect, 0x0001 | 0x0004 | 0x0020);
+                let (width, height) = (rect.right, rect.bottom);
+                if width > 0 && height > 0 {
+                    DESIGN.with(|design| {
+                        let pixels = super::ui::fit(
+                            design.get_or_init(super::ui::render),
+                            width as usize,
+                            height as usize,
+                        );
+                        let header = BitmapHeader {
+                            size: 40,
+                            width,
+                            height: -height,
+                            planes: 1,
+                            bits: 32,
+                            compression: 0,
+                            image_size: 0,
+                            xppm: 0,
+                            yppm: 0,
+                            used: 0,
+                            important: 0,
+                        };
+                        StretchDIBits(
+                            dc,
+                            0,
+                            0,
+                            width,
+                            height,
+                            0,
+                            0,
+                            width,
+                            height,
+                            pixels.as_ptr().cast(),
+                            &header,
+                            0,
+                            0x00cc0020,
+                        );
+                    });
+                }
                 EndPaint(hwnd, &paint);
                 0
             }
@@ -134,23 +189,23 @@ mod platform {
                 name: name.as_ptr(),
             };
             assert_ne!(RegisterClassW(&class), 0, "Unable to register window class");
-            let title = wide("OS Flashing Utility");
+            let title = wide("OS Flash Utility");
             let hwnd = CreateWindowExW(
                 0,
                 name.as_ptr(),
                 title.as_ptr(),
-                0x00CF0000,
+                0x00cf0000,
                 i32::MIN,
                 i32::MIN,
-                900,
-                540,
+                1200,
+                760,
                 null_mut(),
                 null_mut(),
                 instance,
                 null_mut(),
             );
             assert!(!hwnd.is_null(), "Unable to create window");
-            ShowWindow(hwnd, 5);
+            ShowWindow(hwnd, 3);
             let mut msg: Message = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
@@ -162,8 +217,8 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::WELCOME;
-    use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
+    use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+    use std::ptr::{null, null_mut};
     type Display = c_void;
     type Window = c_ulong;
     #[repr(C)]
@@ -186,8 +241,9 @@ mod platform {
     extern "C" {
         fn XOpenDisplay(name: *const c_char) -> *mut Display;
         fn XDefaultScreen(d: *mut Display) -> c_int;
+        fn XDefaultVisual(d: *mut Display, screen: c_int) -> *mut c_void;
+        fn XDefaultDepth(d: *mut Display, screen: c_int) -> c_int;
         fn XRootWindow(d: *mut Display, screen: c_int) -> Window;
-        fn XBlackPixel(d: *mut Display, screen: c_int) -> c_ulong;
         fn XCreateSimpleWindow(
             d: *mut Display,
             parent: Window,
@@ -203,10 +259,19 @@ mod platform {
         fn XSelectInput(d: *mut Display, w: Window, mask: c_long) -> c_int;
         fn XInternAtom(d: *mut Display, name: *const c_char, only: c_int) -> c_ulong;
         fn XSetWMProtocols(d: *mut Display, w: Window, atoms: *mut c_ulong, count: c_int) -> c_int;
+        fn XChangeProperty(
+            d: *mut Display,
+            w: Window,
+            property: c_ulong,
+            kind: c_ulong,
+            format: c_int,
+            mode: c_int,
+            data: *const u8,
+            count: c_int,
+        ) -> c_int;
         fn XMapWindow(d: *mut Display, w: Window) -> c_int;
         fn XCreateGC(d: *mut Display, w: Window, mask: c_ulong, values: *mut c_void)
             -> *mut c_void;
-        fn XSetForeground(d: *mut Display, gc: *mut c_void, color: c_ulong) -> c_int;
         fn XNextEvent(d: *mut Display, event: *mut Event) -> c_int;
         fn XGetGeometry(
             d: *mut Display,
@@ -219,53 +284,84 @@ mod platform {
             border: *mut c_uint,
             depth: *mut c_uint,
         ) -> c_int;
-        fn XClearWindow(d: *mut Display, w: Window) -> c_int;
-        fn XDrawString(
+        fn XCreateImage(
+            d: *mut Display,
+            visual: *mut c_void,
+            depth: c_uint,
+            format: c_int,
+            offset: c_int,
+            data: *mut c_char,
+            w: c_uint,
+            h: c_uint,
+            pad: c_int,
+            stride: c_int,
+        ) -> *mut c_void;
+        fn XPutImage(
             d: *mut Display,
             w: Window,
             gc: *mut c_void,
-            x: c_int,
-            y: c_int,
-            text: *const c_char,
-            len: c_int,
+            image: *mut c_void,
+            sx: c_int,
+            sy: c_int,
+            dx: c_int,
+            dy: c_int,
+            width: c_uint,
+            height: c_uint,
         ) -> c_int;
-        fn XFlush(d: *mut Display) -> c_int;
+        fn XDestroyImage(image: *mut c_void) -> c_int;
         fn XFreeGC(d: *mut Display, gc: *mut c_void) -> c_int;
         fn XCloseDisplay(d: *mut Display) -> c_int;
+        fn XFlush(d: *mut Display) -> c_int;
+    }
+    extern "C" {
+        fn malloc(size: usize) -> *mut c_void;
     }
     pub fn run() {
         unsafe {
-            let d = XOpenDisplay(std::ptr::null());
+            let d = XOpenDisplay(null());
             assert!(
                 !d.is_null(),
-                "Cannot open X display. Run in a desktop session with X11 or XWayland."
+                "Cannot open X display. Run in an X11 or XWayland session."
             );
             let screen = XDefaultScreen(d);
-            let w = XCreateSimpleWindow(
-                d,
-                XRootWindow(d, screen),
-                0,
-                0,
-                900,
-                540,
-                0,
-                0,
-                XBlackPixel(d, screen),
-            );
-            XStoreName(d, w, CString::new("OS Flashing Utility").unwrap().as_ptr());
+            let visual = XDefaultVisual(d, screen);
+            let depth = XDefaultDepth(d, screen);
+            assert_eq!(depth, 24, "A 24-bit TrueColor X display is required");
+            let w = XCreateSimpleWindow(d, XRootWindow(d, screen), 0, 0, 1200, 760, 0, 0, 0x06162c);
+            XStoreName(d, w, c"OS Flash Utility".as_ptr());
             XSelectInput(d, w, (1 << 15) | (1 << 17));
             let mut close = XInternAtom(d, c"WM_DELETE_WINDOW".as_ptr(), 0);
             XSetWMProtocols(d, w, &mut close, 1);
-            let gc = XCreateGC(d, w, 0, std::ptr::null_mut());
-            XSetForeground(d, gc, 0xffffff);
+            // Request fullscreen from an EWMH-compatible window manager.
+            let state = XInternAtom(d, c"_NET_WM_STATE".as_ptr(), 0);
+            let fullscreen = XInternAtom(d, c"_NET_WM_STATE_FULLSCREEN".as_ptr(), 0);
+            XChangeProperty(
+                d,
+                w,
+                state,
+                4,
+                32,
+                0,
+                (&fullscreen as *const c_ulong).cast(),
+                1,
+            );
+            let gc = XCreateGC(d, w, 0, null_mut());
+            let design = super::ui::render();
             XMapWindow(d, w);
             loop {
                 let mut event = Event { data: [0; 24] };
                 XNextEvent(d, &mut event);
                 match event.kind {
                     12 | 22 => {
-                        let (mut root, mut x, mut y, mut width, mut height, mut border, mut depth) =
-                            (0, 0, 0, 0, 0, 0, 0);
+                        let (
+                            mut root,
+                            mut x,
+                            mut y,
+                            mut width,
+                            mut height,
+                            mut border,
+                            mut depth_out,
+                        ) = (0, 0, 0, 0, 0, 0, 0);
                         XGetGeometry(
                             d,
                             w,
@@ -275,20 +371,44 @@ mod platform {
                             &mut width,
                             &mut height,
                             &mut border,
-                            &mut depth,
+                            &mut depth_out,
                         );
-                        XClearWindow(d, w);
-                        // Xlib's default fixed font is 6 pixels wide, with a 13-pixel height.
-                        XDrawString(
+                        if width == 0 || height == 0 {
+                            continue;
+                        }
+                        let pixels = super::ui::fit(&design, width as usize, height as usize);
+                        let bytes = pixels.len() * 4;
+                        let data = malloc(bytes);
+                        if data.is_null() {
+                            continue;
+                        }
+                        std::ptr::copy_nonoverlapping(
+                            pixels.as_ptr().cast::<u8>(),
+                            data.cast::<u8>(),
+                            bytes,
+                        );
+                        let image = XCreateImage(
                             d,
-                            w,
-                            gc,
-                            (width as i32 - WELCOME.len() as i32 * 6) / 2,
-                            height as i32 / 2 + 4,
-                            WELCOME.as_ptr().cast(),
-                            WELCOME.len() as c_int,
+                            visual,
+                            depth as c_uint,
+                            2,
+                            0,
+                            data.cast(),
+                            width,
+                            height,
+                            32,
+                            0,
                         );
-                        XFlush(d);
+                        if !image.is_null() {
+                            XPutImage(d, w, gc, image, 0, 0, 0, 0, width, height);
+                            XDestroyImage(image);
+                            XFlush(d);
+                        } else {
+                            extern "C" {
+                                fn free(ptr: *mut c_void);
+                            }
+                            free(data);
+                        }
                     }
                     33 if (*(std::ptr::addr_of!(event).cast::<ClientMessage>())).data[0]
                         as c_ulong

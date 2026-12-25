@@ -1,8 +1,8 @@
 # OS Flashing Utility
 
-A minimal native Rust desktop window for Windows 11 and Ubuntu. It displays “Welcome to the world of OS Flashing Utility” centered in the window and keeps it centered on resize.
+A native Rust desktop interface for Windows 11 and Ubuntu. The blue installer layout includes a two-step indicator, image selection panel, and internal disk target status. The Browse files button is currently visual only and has no click action.
 
-The Windows implementation uses Win32. Ubuntu uses X11, including XWayland when available in a Wayland desktop session. There are no external Rust crate dependencies. This initial application only displays the welcome screen and does not flash devices.
+The Windows implementation uses Win32. Ubuntu uses X11, including XWayland when available in a Wayland desktop session. There are no external Rust crate dependencies. The Linux window requests fullscreen from an EWMH-compatible window manager. The interface scales to the available window size. This version does not select images or flash devices.
 
 ## Develop on Windows
 
@@ -49,3 +49,4 @@ cargo run --locked
 ```
 
 Install Rust through rustup first if Cargo is unavailable. The release binary is produced by `cargo build --release --locked` under `target/release/`.
+
