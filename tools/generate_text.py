@@ -12,6 +12,7 @@ items = {
  'hint': ('Browse for an IMG file', 19, False),
  'browse': ('Browse files', 20, True),
  'status': ('No image selected', 17, False),
+ 'selected': ('Image selected', 17, True),
  'target': ('Target: Internal system disk', 17, True),
  'one': ('1', 19, True),
  'two': ('2', 19, True),

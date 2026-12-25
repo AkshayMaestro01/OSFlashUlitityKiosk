@@ -3,6 +3,9 @@
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod ui;
 
+#[cfg(target_os = "linux")]
+mod chooser;
+
 #[cfg(target_os = "windows")]
 mod platform {
     use std::cell::OnceCell;
@@ -240,6 +243,24 @@ mod platform {
         format: c_int,
         data: [c_long; 5],
     }
+    #[repr(C)]
+    struct ButtonEvent {
+        kind: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: *mut Display,
+        window: Window,
+        root: Window,
+        subwindow: Window,
+        time: c_ulong,
+        x: c_int,
+        y: c_int,
+        x_root: c_int,
+        y_root: c_int,
+        state: c_uint,
+        button: c_uint,
+        same_screen: c_int,
+    }
     #[link(name = "X11")]
     extern "C" {
         fn XOpenDisplay(name: *const c_char) -> *mut Display;
@@ -315,6 +336,15 @@ mod platform {
         fn XFreeGC(d: *mut Display, gc: *mut c_void) -> c_int;
         fn XCloseDisplay(d: *mut Display) -> c_int;
         fn XFlush(d: *mut Display) -> c_int;
+        fn XClearArea(
+            d: *mut Display,
+            w: Window,
+            x: c_int,
+            y: c_int,
+            width: c_uint,
+            height: c_uint,
+            exposures: c_int,
+        ) -> c_int;
     }
     extern "C" {
         fn malloc(size: usize) -> *mut c_void;
@@ -332,7 +362,7 @@ mod platform {
             assert_eq!(depth, 24, "A 24-bit TrueColor X display is required");
             let w = XCreateSimpleWindow(d, XRootWindow(d, screen), 0, 0, 1200, 760, 0, 0, 0x06162c);
             XStoreName(d, w, c"OS Flash Utility".as_ptr());
-            XSelectInput(d, w, (1 << 15) | (1 << 17));
+            XSelectInput(d, w, (1 << 2) | (1 << 15) | (1 << 17));
             let mut close = XInternAtom(d, c"WM_DELETE_WINDOW".as_ptr(), 0);
             XSetWMProtocols(d, w, &mut close, 1);
             // Request fullscreen from an EWMH-compatible window manager.
@@ -349,12 +379,51 @@ mod platform {
                 1,
             );
             let gc = XCreateGC(d, w, 0, null_mut());
-            let design = super::ui::render();
+            let mut design = super::ui::render();
+            let mut _selected: Option<std::path::PathBuf> = None;
             XMapWindow(d, w);
             loop {
                 let mut event = Event { data: [0; 24] };
                 XNextEvent(d, &mut event);
                 match event.kind {
+                    4 => {
+                        let button = &*std::ptr::addr_of!(event).cast::<ButtonEvent>();
+                        let (
+                            mut root,
+                            mut x,
+                            mut y,
+                            mut width,
+                            mut height,
+                            mut border,
+                            mut depth_out,
+                        ) = (0, 0, 0, 0, 0, 0, 0);
+                        XGetGeometry(
+                            d,
+                            w,
+                            &mut root,
+                            &mut x,
+                            &mut y,
+                            &mut width,
+                            &mut height,
+                            &mut border,
+                            &mut depth_out,
+                        );
+                        let scale = (width as f64 / 1200.0).min(height as f64 / 760.0);
+                        if button.button == 1 && scale > 0.0 {
+                            let px =
+                                (button.x as f64 - (width as f64 - 1200.0 * scale) / 2.0) / scale;
+                            let py =
+                                (button.y as f64 - (height as f64 - 760.0 * scale) / 2.0) / scale;
+                            if (506.0..694.0).contains(&px) && (502.0..551.0).contains(&py) {
+                                if let Some(path) = super::chooser::open() {
+                                    _selected = Some(path);
+                                    design = super::ui::render_selected();
+                                    // Request a repaint after the dialog closes.
+                                    XClearArea(d, w, 0, 0, 0, 0, 1);
+                                }
+                            }
+                        }
+                    }
                     12 | 22 => {
                         let (
                             mut root,
@@ -430,6 +499,11 @@ mod platform {
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--file-chooser")) {
+        chooser::run_dialog();
+        return;
+    }
     platform::run();
 }
 

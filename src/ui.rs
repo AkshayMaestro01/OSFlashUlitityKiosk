@@ -174,6 +174,15 @@ impl Canvas {
 }
 
 pub fn render() -> Vec<u32> {
+    render_state(false)
+}
+
+#[cfg(target_os = "linux")]
+pub fn render_selected() -> Vec<u32> {
+    render_state(true)
+}
+
+fn render_state(selected: bool) -> Vec<u32> {
     let mut c = Canvas {
         pixels: vec![0; PIXEL_W * PIXEL_H],
     };
@@ -277,7 +286,11 @@ pub fn render() -> Vec<u32> {
     );
     c.line(219.0, 612.0, 981.0, 612.0, 1.2, 0x345575);
     c.text(
-        include_bytes!("../assets/status.alpha"),
+        if selected {
+            include_bytes!("../assets/selected.alpha").as_slice()
+        } else {
+            include_bytes!("../assets/status.alpha").as_slice()
+        },
         219,
         632,
         MUTED,
