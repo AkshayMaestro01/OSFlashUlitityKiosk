@@ -100,15 +100,12 @@ fn passes_report() -> Report {
         controller: String::new(),
         raid: String::new(),
         boot: String::new(),
-        layout: (0..5)
-            .map(|i| Partition {
-                name: format!("p{i}"),
-                start: i,
-                end: i,
-                type_guid: String::new(),
-                attributes: None,
-            })
-            .collect(),
+        plan: Some({
+            let f = Fixture::new();
+            let i = f.image();
+            partition_plan::plan(disk().bytes, 512, i.raw_bytes, &i.partitions, &i.policy).unwrap()
+        }),
+        data_mode: Some(partition_plan::DataMode::CreateEmpty),
         commands: Vec::new(),
         complete: true,
         checks: [
@@ -124,6 +121,7 @@ fn passes_report() -> Report {
             "backup-file",
             "gpt",
             "ntfsclone",
+            "sha-data",
             "identity",
             "protection",
             "block",
@@ -138,12 +136,20 @@ fn passes_report() -> Report {
             id: id.into(),
             title: "a".into(),
             category: "test".into(),
-            mandatory: true,
-            status: Status::Passed,
+            mandatory: !matches!(id, "backup-file" | "ntfsclone" | "sha-data"),
+            status: if matches!(id, "backup-file" | "ntfsclone" | "sha-data") {
+                Status::Skipped
+            } else {
+                Status::Passed
+            },
             description: String::new(),
             expected: String::new(),
             actual: String::new(),
-            reason: String::new(),
+            reason: if matches!(id, "backup-file" | "ntfsclone" | "sha-data") {
+                "Not required by selected Data provisioning mode".into()
+            } else {
+                String::new()
+            },
             millis: 0,
         })
         .collect(),
@@ -249,7 +255,7 @@ fn missing_and_wrong_files() {
     let f = Fixture::new();
     let image = f.image();
     assert!(image_catalog::checked_file(&image, &image.raw, image.raw_bytes).is_err());
-    assert!(image_catalog::checked_file(&image, &image.backup, image.backup_bytes).is_err());
+    assert!(image.backup.is_none());
     std::fs::write(image.directory.join("small.img"), b"abc").unwrap();
     assert!(image_catalog::checked_file(&image, "small.img", 4).is_err());
     assert!(image_catalog::checked_file(&image, "small.img", 3).is_ok());
@@ -350,7 +356,7 @@ fn capacity_rules() {
     let first = &image.partitions;
     assert!(partition_plan::plan(500061700096, 512, image.raw_bytes, first, &image.policy).is_ok());
     let mut smaller = image.policy.clone();
-    smaller.allow_smaller = true;
+    smaller.profiles.last_mut().unwrap().allow_smaller = true;
     assert!(partition_plan::plan(256058064896, 512, image.raw_bytes, first, &smaller).is_ok());
     assert!(partition_plan::plan(1000000, 512, image.raw_bytes, first, &image.policy).is_err());
     let mut policy = image.policy.clone();
@@ -506,9 +512,10 @@ fn policy_refuses_unapproved_shrink() {
     let f = Fixture::new();
     let image = f.image();
     let mut p = image.policy.clone();
-    p.allow_smaller = false;
+    p.profiles.last_mut().unwrap().allow_smaller = false;
+    p.data_min_bytes = 50 * 1073741824;
     assert!(
-        partition_plan::plan(256058064896, 512, image.raw_bytes, &image.partitions, &p).is_err()
+        partition_plan::plan(200000000000, 512, image.raw_bytes, &image.partitions, &p).is_err()
     );
 }
 
@@ -528,4 +535,226 @@ fn cancelled_validation_cannot_pass_or_write_report() {
     );
     assert!(!r.passed());
     assert!(!f.0.join("Backups").exists());
+}
+
+#[test]
+fn capacity_profiles_and_exact_boundaries() {
+    let f = Fixture::new();
+    let i = f.image();
+    for (bytes, profile, c) in [
+        (64000000000, "64GB", 45u64),
+        (128035676160, "128GB", 80),
+        (256058064896, "256GB_PLUS", 150),
+        (500061700096, "256GB_PLUS", 150),
+        (1000204886016, "256GB_PLUS", 150),
+        (2000000000000, "256GB_PLUS", 150),
+        (60000000000, "64GB", 45),
+        (100000000000, "128GB", 80),
+        (200000000000, "256GB_PLUS", 150),
+        (100000000000 - 512, "64GB", 45),
+        (200000000000 - 512, "128GB", 80),
+    ] {
+        let p = partition_plan::plan(bytes, 512, i.raw_bytes, &i.partitions, &i.policy).unwrap();
+        assert!(p.valid());
+        assert_eq!(p.selected_profile, profile);
+        assert_eq!(p.planned_windows_bytes, c * 1073741824);
+    }
+    assert!(partition_plan::plan(
+        60000000000 - 512,
+        512,
+        i.raw_bytes,
+        &i.partitions,
+        &i.policy
+    )
+    .is_err());
+    assert!(
+        partition_plan::plan(60000000000 - 1, 512, i.raw_bytes, &i.partitions, &i.policy).is_err()
+    );
+    for (bytes, expected) in [
+        (
+            128035676160,
+            [
+                (2048, 206847),
+                (206848, 239615),
+                (239616, 168011775),
+                (168011776, 169326591),
+                (169326592, 250068991),
+            ],
+        ),
+        (
+            500061700096,
+            [
+                (2048, 206847),
+                (206848, 239615),
+                (239616, 314812415),
+                (314812416, 316127231),
+                (316127232, 976680959),
+            ],
+        ),
+    ] {
+        let p = partition_plan::plan(bytes, 512, i.raw_bytes, &i.partitions, &i.policy).unwrap();
+        assert_eq!(
+            p.iter().map(|p| (p.start, p.end)).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(p.valid());
+    }
+}
+#[test]
+fn provisioning_modes_and_reduction() {
+    use partition_plan::DataMode;
+    let f = Fixture::new();
+    let i = f.image();
+    let mut policy = i.policy.clone();
+    policy.data_mode = DataMode::RestoreBackup;
+    policy.data_min_bytes = 94876205056;
+    let p = partition_plan::plan(500061700096, 512, i.raw_bytes, &i.partitions, &policy).unwrap();
+    assert_eq!(p.len(), 5);
+    assert!(p.planned_data_bytes >= policy.data_min_bytes);
+    assert!(partition_plan::plan(128035676160, 512, i.raw_bytes, &i.partitions, &policy).is_err());
+    policy.data_mode = DataMode::None;
+    let p = partition_plan::plan(128035676160, 512, i.raw_bytes, &i.partitions, &policy).unwrap();
+    assert_eq!(p.len(), 4);
+    assert_eq!(p.planned_data_bytes, 0);
+    assert!(p.valid());
+    policy.data_mode = DataMode::CreateEmpty;
+    policy.data_min_bytes = 50 * 1073741824;
+    let p = partition_plan::plan(200000000000, 512, i.raw_bytes, &i.partitions, &policy).unwrap();
+    assert!(p.preferred_reduced && p.valid());
+    policy.profiles.last_mut().unwrap().allow_smaller = false;
+    assert!(partition_plan::plan(200000000000, 512, i.raw_bytes, &i.partitions, &policy).is_err());
+}
+#[test]
+fn invalid_policies_and_bounds() {
+    let f = Fixture::new();
+    let i = f.image();
+    let mut policies = Vec::new();
+    let mut p = i.policy.clone();
+    p.profiles.clear();
+    policies.push(p);
+    let mut p = i.policy.clone();
+    p.profiles[1].minimum_disk_bytes = p.profiles[0].minimum_disk_bytes;
+    policies.push(p);
+    let mut p = i.policy.clone();
+    p.profiles[0].preferred_windows_bytes = 1;
+    policies.push(p);
+    let mut p = i.policy.clone();
+    p.profiles[0].minimum_windows_bytes = 512;
+    policies.push(p);
+    let mut p = i.policy.clone();
+    p.alignment_bytes = 1000;
+    policies.push(p);
+    for p in policies {
+        assert!(partition_plan::validate_policy(&p, 512).is_err());
+    }
+    let mut parts = i.partitions.clone();
+    parts[1].start = parts[0].end;
+    assert!(partition_plan::plan(500061700096, 512, i.raw_bytes, &parts, &i.policy).is_err());
+    let mut parts = i.partitions.clone();
+    parts[3].end = u64::MAX;
+    assert!(partition_plan::validate_bounds(&parts, i.raw_bytes / 512, 512).is_err());
+    let mut p = i.policy.clone();
+    p.data_min_bytes = u64::MAX;
+    assert!(partition_plan::plan(500061700096, 512, i.raw_bytes, &i.partitions, &p).is_err());
+}
+fn replace_manifest(f: &Fixture, text: &str) -> Result<Image, String> {
+    std::fs::write(
+        f.0.join("OSImages/Windows11IoTEnterpriseLTSC/manifest.json"),
+        text,
+    )
+    .unwrap();
+    image_catalog::load(&f.0)
+}
+#[test]
+fn manifest_versions_modes_and_strictness() {
+    let f = Fixture::new();
+    let v1 = include_str!("../../examples/Windows11IoTEnterpriseLTSC/manifest.v1.json");
+    let restore =
+        include_str!("../../examples/Windows11IoTEnterpriseLTSC/manifest.restore-backup.json");
+    let none = include_str!("../../examples/Windows11IoTEnterpriseLTSC/manifest.none.json");
+    let create = include_str!("../../examples/Windows11IoTEnterpriseLTSC/manifest.json");
+    assert_eq!(
+        replace_manifest(&f, v1).unwrap().policy.data_mode,
+        partition_plan::DataMode::RestoreBackup
+    );
+    assert!(replace_manifest(&f, restore).unwrap().backup.is_some());
+    assert!(replace_manifest(&f, none).unwrap().backup.is_none());
+    assert!(replace_manifest(&f, create).unwrap().backup.is_none());
+    assert!(replace_manifest(&f, &create.replace("CREATE_EMPTY", "UNKNOWN")).is_err());
+    assert!(replace_manifest(
+        &f,
+        &create.replace("\"schema_version\": 2", "\"schema_version\": 3")
+    )
+    .is_err());
+    let mut missing = restore.to_string();
+    let pos = missing.rfind("\"data_backup\"").unwrap();
+    missing.replace_range(pos..missing.len() - 1, "\"data_backup\": null\n");
+    assert!(replace_manifest(&f, &missing).is_err());
+    assert!(replace_manifest(&f, &create.replace("1048576", "1000")).is_err());
+    assert!(replace_manifest(&f, &create.replace("\"NTFS\"", "\"FAT32\"")).is_err());
+}
+#[test]
+fn mode_aware_progression_and_invalid_plans() {
+    use partition_plan::DataMode;
+    let f = Fixture::new();
+    let i = f.image();
+    let mut r = passes_report();
+    assert!(r.passed());
+    r.mode = Mode::Full;
+    assert!(!r.passed());
+    let mut c = r.checks[0].clone();
+    c.id = "sha-raw".into();
+    r.checks.push(c);
+    assert!(r.passed());
+    r.checks.push(r.checks[0].clone());
+    assert!(!r.passed());
+    r.checks.pop();
+    r.plan.as_mut().unwrap().partitions[0].end = u64::MAX;
+    assert!(!r.passed());
+    for mode in [DataMode::RestoreBackup, DataMode::None] {
+        let mut r = passes_report();
+        let mut policy = i.policy.clone();
+        policy.data_mode = mode;
+        if mode == DataMode::RestoreBackup {
+            policy.data_min_bytes = 94876205056;
+        }
+        r.plan = Some(
+            partition_plan::plan(r.target.bytes, 512, i.raw_bytes, &i.partitions, &policy).unwrap(),
+        );
+        r.data_mode = Some(mode);
+        r.mode = Mode::Full;
+        let mut c = r.checks[0].clone();
+        c.id = "sha-raw".into();
+        r.checks.push(c);
+        if mode == DataMode::RestoreBackup {
+            assert!(!r.passed());
+            for c in &mut r.checks {
+                if matches!(c.id.as_str(), "backup-file" | "ntfsclone" | "sha-data") {
+                    c.mandatory = true;
+                    c.status = Status::Passed;
+                    c.reason.clear();
+                }
+            }
+        }
+        assert!(r.passed());
+        r.checks.retain(|c| c.id != "protection");
+        assert!(!r.passed());
+    }
+}
+#[test]
+fn backup_file_validation_and_report_json() {
+    let f = Fixture::new();
+    let restore =
+        include_str!("../../examples/Windows11IoTEnterpriseLTSC/manifest.restore-backup.json");
+    let i = replace_manifest(&f, restore).unwrap();
+    let b = i.backup.as_ref().unwrap();
+    assert!(image_catalog::checked_file(&i, &b.filename, b.bytes).is_err());
+    std::fs::write(i.directory.join(&b.filename), b"bad").unwrap();
+    assert!(image_catalog::checked_file(&i, &b.filename, b.bytes).is_err());
+    let report = passes_report();
+    let v = json::parse(&report.json()).unwrap();
+    assert_eq!(
+        v.get("planning").get("selected_profile").str(),
+        Some("256GB_PLUS")
+    );
 }

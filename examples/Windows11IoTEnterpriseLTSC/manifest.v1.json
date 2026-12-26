@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "os": "Windows 11 IoT Enterprise LTSC",
+  "architecture": "x86_64",
+  "boot_mode": "UEFI",
+  "partition_table": "GPT",
+  "logical_sector_size": 512,
+  "image": {
+    "filename": "windows-ipc-optimized.img",
+    "format": "RAW",
+    "size_bytes": 29787947008,
+    "sha256": null
+  },
+  "partitions": [
+    {
+      "name": "EFI",
+      "start": 2048,
+      "end": 206847,
+      "type_guid": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+    },
+    {
+      "name": "MSR",
+      "start": 206848,
+      "end": 239615,
+      "type_guid": "E3C9E316-0B5C-4DB8-817D-F92DF00215AE"
+    },
+    {
+      "name": "Windows C",
+      "start": 239616,
+      "end": 56862719,
+      "type_guid": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
+    },
+    {
+      "name": "Recovery",
+      "start": 56862720,
+      "end": 58177535,
+      "type_guid": "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC"
+    }
+  ],
+  "data_backup": {
+    "filename": "transcend-original-data.ntfsclone",
+    "format": "NTFSCLONE",
+    "size_bytes": 95980493,
+    "minimum_partition_bytes": 94876205056,
+    "sha256": null
+  },
+  "planning": {
+    "preferred_windows_bytes": 161061273600,
+    "minimum_windows_bytes": 28991029248,
+    "alignment_bytes": 1048576,
+    "allow_smaller": false
+  },
+  "storage": {
+    "supported": [
+      "sata",
+      "nvme",
+      "hardware_raid",
+      "md_raid1"
+    ],
+    "approved_pci_ids": [],
+    "controller_drivers": {},
+    "required_boot_drivers": [
+      "storahci.sys"
+    ],
+    "blocked_pci_ids": [
+      "8086:A77F"
+    ]
+  }
+}

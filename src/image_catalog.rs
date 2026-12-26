@@ -1,6 +1,6 @@
 use crate::{
     json::{self, Value},
-    partition_plan::{Partition, Policy},
+    partition_plan::{self, DataMode, Partition, Policy, Profile},
 };
 use std::path::{Path, PathBuf};
 
@@ -16,9 +16,7 @@ pub struct Image {
     pub raw: String,
     pub raw_bytes: u64,
     pub raw_sha: Option<String>,
-    pub backup: String,
-    pub backup_bytes: u64,
-    pub backup_sha: Option<String>,
+    pub backup: Option<Backup>,
     pub partitions: Vec<Partition>,
     pub guids: Vec<String>,
     pub policy: Policy,
@@ -27,6 +25,14 @@ pub struct Image {
     pub blocked_ids: Vec<String>,
     pub drivers: Vec<String>,
     pub controller_drivers: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Backup {
+    pub filename: String,
+    pub bytes: u64,
+    pub sha: Option<String>,
+    pub minimum_partition_bytes: u64,
 }
 
 fn string(v: &Value, key: &str) -> Result<String, String> {
@@ -98,13 +104,13 @@ pub fn load(root: &Path) -> Result<Image, String> {
     }
     let text = std::fs::read_to_string(manifest).map_err(|e| e.to_string())?;
     let v = json::parse(&text)?;
-    if number(&v, "schema_version")? != 1 {
+    let version = number(&v, "schema_version")?;
+    if !matches!(version, 1 | 2) {
         return Err("unsupported manifest schema".into());
     }
     let raw = v.get("image");
-    let backup = v.get("data_backup");
+    let backup_value = v.get("data_backup");
     if string(raw, "format")? != "RAW"
-        || string(backup, "format")? != "NTFSCLONE"
         || string(&v, "partition_table")? != "GPT"
         || string(&v, "boot_mode")? != "UEFI"
         || string(&v, "architecture")? != "x86_64"
@@ -120,7 +126,10 @@ pub fn load(root: &Path) -> Result<Image, String> {
             start: number(p, "start")?,
             end: number(p, "end")?,
             type_guid: string(p, "type_guid")?.to_ascii_uppercase(),
-            attributes: p.get("attributes").u64(),
+            attributes: match p.get("attributes") {
+                Value::Null => None,
+                v => Some(v.u64().ok_or("invalid partition attributes")?),
+            },
         });
         guids.push(string(p, "type_guid")?.to_ascii_uppercase());
     }
@@ -133,7 +142,24 @@ pub fn load(root: &Path) -> Result<Image, String> {
     {
         return Err("expected EFI, MSR, Windows C, Recovery layout".into());
     }
+    if guids.iter().any(|g| {
+        g.len() != 36
+            || !g.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+    }) {
+        return Err("invalid partition type GUID".into());
+    }
     let policy = v.get("planning");
+    match policy.get("partition_policy") {
+        Value::Null => (),
+        Value::String(s) if s == "PRESERVE_WINDOWS_GPT" => (),
+        _ => return Err("unsupported partition policy".into()),
+    }
     let recovery_bytes = partitions[3]
         .end
         .checked_sub(partitions[3].start)
@@ -147,6 +173,107 @@ pub fn load(root: &Path) -> Result<Image, String> {
         .and_then(|n| n.checked_mul(512))
         .ok_or("Windows size overflow")?;
     let storage = v.get("storage");
+    let (data_mode, profiles, alignment_bytes, data_min_bytes, data_label) = if version == 1 {
+        (
+            DataMode::RestoreBackup,
+            vec![Profile {
+                name: "V1".into(),
+                minimum_disk_bytes: 0,
+                preferred_windows_bytes: number(policy, "preferred_windows_bytes")?,
+                minimum_windows_bytes: number(policy, "minimum_windows_bytes")?,
+                allow_smaller: policy
+                    .get("allow_smaller")
+                    .bool()
+                    .ok_or("invalid allow_smaller")?,
+            }],
+            number(policy, "alignment_bytes")?,
+            number(backup_value, "minimum_partition_bytes")?,
+            "Data".into(),
+        )
+    } else {
+        let data = policy.get("data");
+        let mode = match string(data, "mode")?.as_str() {
+            "RESTORE_BACKUP" => DataMode::RestoreBackup,
+            "CREATE_EMPTY" => DataMode::CreateEmpty,
+            "NONE" => DataMode::None,
+            _ => return Err("unsupported Data provisioning mode".into()),
+        };
+        if mode != DataMode::None && string(data, "filesystem")? != "NTFS" {
+            return Err("unsupported Data filesystem".into());
+        }
+        let label = if mode == DataMode::None {
+            "Data".into()
+        } else {
+            string(data, "label")?
+        };
+        let minimum = if mode == DataMode::None {
+            0
+        } else {
+            number(data, "minimum_partition_bytes")?
+        };
+        let profiles = policy
+            .get("allocation_profiles")
+            .array()
+            .ok_or("missing allocation profiles")?
+            .iter()
+            .map(|f| {
+                Ok(Profile {
+                    name: string(f, "name")?,
+                    minimum_disk_bytes: number(f, "minimum_disk_bytes")?,
+                    preferred_windows_bytes: number(f, "preferred_windows_bytes")?,
+                    minimum_windows_bytes: number(f, "minimum_windows_bytes")?,
+                    allow_smaller: f
+                        .get("allow_smaller")
+                        .bool()
+                        .ok_or("invalid allow_smaller")?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        (
+            mode,
+            profiles,
+            number(policy, "alignment_bytes")?,
+            minimum,
+            label,
+        )
+    };
+    let backup = if data_mode == DataMode::RestoreBackup {
+        if string(backup_value, "format")? != "NTFSCLONE" {
+            return Err("unsupported backup format".into());
+        }
+        let b = Backup {
+            filename: filename(string(backup_value, "filename")?)?,
+            bytes: number(backup_value, "size_bytes")?,
+            sha: checksum(backup_value)?,
+            minimum_partition_bytes: number(backup_value, "minimum_partition_bytes")?,
+        };
+        if b.bytes == 0
+            || b.minimum_partition_bytes == 0
+            || data_min_bytes < b.minimum_partition_bytes
+        {
+            return Err("Data minimum must cover the complete backup filesystem".into());
+        }
+        Some(b)
+    } else {
+        None
+    };
+    let policy = Policy {
+        schema_version: version,
+        windows_start: partitions[2].start,
+        source_windows_bytes,
+        recovery_bytes,
+        data_min_bytes,
+        alignment_bytes,
+        profiles,
+        data_mode,
+        data_label,
+    };
+    partition_plan::validate_policy(&policy, 512)?;
+    let raw_bytes = number(raw, "size_bytes")?;
+    if !raw_bytes.is_multiple_of(512) {
+        return Err("invalid RAW size".into());
+    }
+    partition_plan::validate_bounds(&partitions, raw_bytes / 512, 512)?;
     let approved_ids = strings(storage, "approved_pci_ids")?;
     let mut controller_drivers = std::collections::BTreeMap::new();
     for id in &approved_ids {
@@ -165,24 +292,10 @@ pub fn load(root: &Path) -> Result<Image, String> {
         table: string(&v, "partition_table")?,
         sector: 512,
         raw: filename(string(raw, "filename")?)?,
-        raw_bytes: number(raw, "size_bytes")?,
+        raw_bytes,
         raw_sha: checksum(raw)?,
-        backup: filename(string(backup, "filename")?)?,
-        backup_bytes: number(backup, "size_bytes")?,
-        backup_sha: checksum(backup)?,
-        policy: Policy {
-            windows_start: partitions[2].start,
-            source_windows_bytes,
-            recovery_bytes,
-            data_min_bytes: number(backup, "minimum_partition_bytes")?,
-            preferred_windows_bytes: number(policy, "preferred_windows_bytes")?,
-            minimum_windows_bytes: number(policy, "minimum_windows_bytes")?,
-            alignment_bytes: number(policy, "alignment_bytes")?,
-            allow_smaller: policy
-                .get("allow_smaller")
-                .bool()
-                .ok_or("invalid allow_smaller")?,
-        },
+        backup,
+        policy,
         partitions,
         guids,
         supported: strings(storage, "supported")?,

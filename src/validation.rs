@@ -3,7 +3,7 @@ use crate::{
     disk::{self, Disk},
     image_catalog::{self, Image},
     json,
-    partition_plan::Partition,
+    partition_plan::{DataMode, PartitionPlan},
 };
 use std::{
     path::Path,
@@ -65,12 +65,12 @@ pub struct Report {
     pub raid: String,
     pub boot: String,
     pub checks: Vec<Check>,
-    pub layout: Vec<Partition>,
+    pub plan: Option<PartitionPlan>,
+    pub data_mode: Option<DataMode>,
     pub commands: Vec<String>,
     pub complete: bool,
 }
 impl Report {
-    // Only hardware member health and explicitly skipped checks may be optional.
     pub fn passed(&self) -> bool {
         const REQUIRED: &[&str] = &[
             "root",
@@ -82,9 +82,7 @@ impl Report {
             "manifest",
             "mount",
             "raw-file",
-            "backup-file",
             "gpt",
-            "ntfsclone",
             "identity",
             "protection",
             "block",
@@ -94,58 +92,95 @@ impl Report {
             "controller",
             "plan",
         ];
-        self.complete
-            && self.layout.len() == 5
-            && REQUIRED.iter().all(|id| {
-                self.checks.iter().any(|c| {
-                    c.id == *id
-                        && (c.status == Status::Passed
-                            || (*id == "signatures" && c.status == Status::Warning))
-                })
-            })
-            && (self.mode != Mode::Full
-                || ["sha-raw", "sha-data"].iter().all(|id| {
-                    self.checks
-                        .iter()
-                        .any(|c| c.id == *id && c.mandatory && c.status == Status::Passed)
-                }))
-            && self.checks.iter().all(|c| {
-                if c.mandatory {
-                    c.status == Status::Passed
-                } else {
-                    c.status == Status::Passed
-                        || (c.status == Status::Warning
-                            && matches!(
-                                c.id.as_str(),
-                                "future-tools" | "hardware-health" | "signatures"
-                            ))
-                        || (c.status == Status::Skipped
-                            && c.id == "sha256"
-                            && self.mode == Mode::Quick)
+        let Some(mode) = self.data_mode else {
+            return false;
+        };
+        let Some(plan) = self.plan.as_ref() else {
+            return false;
+        };
+        let expected = if mode == DataMode::None { 4 } else { 5 };
+        let mut ids = std::collections::BTreeSet::new();
+        if !self.complete
+            || plan.data_mode != mode
+            || !plan.valid()
+            || plan.len() != expected
+            || plan.target_capacity_bytes != self.target.bytes
+            || !self.checks.iter().all(|c| ids.insert(c.id.as_str()))
+        {
+            return false;
+        }
+        let passed = |id: &str| {
+            self.checks
+                .iter()
+                .any(|c| c.id == id && c.mandatory && c.status == Status::Passed)
+        };
+        if !REQUIRED
+            .iter()
+            .filter(|id| **id != "signatures")
+            .all(|id| passed(id))
+        {
+            return false;
+        }
+        if !self.checks.iter().any(|c| {
+            c.id == "signatures"
+                && (c.status == Status::Passed
+                    || (!c.mandatory
+                        && c.status == Status::Warning
+                        && c.reason.starts_with("Data-loss warning:")))
+        }) {
+            return false;
+        }
+        if mode == DataMode::RestoreBackup
+            && !["backup-file", "ntfsclone"].iter().all(|id| passed(id))
+        {
+            return false;
+        }
+        if self.mode == Mode::Full
+            && (!passed("sha-raw") || (mode == DataMode::RestoreBackup && !passed("sha-data")))
+        {
+            return false;
+        }
+        self.checks.iter().all(|c| {
+            if c.mandatory {
+                return c.status == Status::Passed;
+            }
+            match c.status {
+                Status::Passed => true,
+                Status::Warning => {
+                    matches!(c.id.as_str(), "future-tools" | "hardware-health")
+                        || (c.id == "signatures" && c.reason.starts_with("Data-loss warning:"))
                 }
-            })
+                Status::Skipped => {
+                    (c.id == "sha256" && self.mode == Mode::Quick)
+                        || (mode != DataMode::RestoreBackup
+                            && matches!(c.id.as_str(), "backup-file" | "ntfsclone" | "sha-data")
+                            && c.reason == "Not required by selected Data provisioning mode")
+                }
+                _ => false,
+            }
+        }) && (mode == DataMode::RestoreBackup
+            || ["backup-file", "ntfsclone", "sha-data"].iter().all(|id| {
+                self.checks
+                    .iter()
+                    .any(|c| c.id == *id && !c.mandatory && c.status == Status::Skipped)
+            }))
     }
     pub fn json(&self) -> String {
         let q = json::quote;
         let checks = self.checks.iter().map(|c| format!(
             r#"{{"id":{},"title":{},"category":{},"mandatory":{},"status":{},"description":{},"expected":{},"actual":{},"reason":{},"duration_ms":{}}}"#,
             q(&c.id),q(&c.title),q(&c.category),c.mandatory,q(c.status.name()),q(&c.description),q(&c.expected),q(&c.actual),q(&c.reason),c.millis)).collect::<Vec<_>>().join(",");
-        let layout = self
-            .layout
-            .iter()
-            .map(|p| {
-                format!(
-                    r#"{{"name":{},"start":{},"end":{},"type_guid":{},"attributes":{}}}"#,
-                    q(&p.name),
-                    p.start,
-                    p.end,
-                    q(&p.type_guid),
-                    p.attributes
-                        .map_or("null".into(), |a| format!("\"{a:016X}\""))
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
+        let layout = self.plan.as_ref().map(|plan| plan.partitions.iter().map(|p| format!(
+            r#"{{"number":{},"name":{},"start":{},"end":{},"size_bytes":{},"type_guid":{},"attributes":{},"filesystem":{},"operation":{}}}"#,
+            p.number,q(&p.name),p.start,p.end,p.size_bytes,q(&p.type_guid),
+            p.attributes.map_or("null".into(), |a| q(&format!("{a:016X}"))),q(&p.filesystem),q(&p.operation)
+        )).collect::<Vec<_>>().join(",")).unwrap_or_default();
+        let planning = self.plan.as_ref().map_or("null".into(), |p| format!(
+            r#"{{"schema_version":{},"selected_profile":{},"data_mode":{},"data_label":{},"intended_data_drive_letter":{},"target_capacity_bytes":{},"logical_sector_size":{},"alignment_bytes":{},"preferred_windows_bytes":{},"minimum_windows_bytes":{},"planned_windows_bytes":{},"planned_data_bytes":{},"minimum_data_bytes":{},"preferred_reduced":{},"reason":{},"partitions":[{}]}}"#,
+            p.schema_version,q(&p.selected_profile),q(p.data_mode.name()),p.data_label.as_deref().map_or("null".into(),q),
+            if p.data_mode == DataMode::None {"null".into()} else {q("D")},p.target_capacity_bytes,p.logical_sector_size,
+            p.alignment_bytes,p.preferred_windows_bytes,p.minimum_windows_bytes,p.planned_windows_bytes,
+            p.planned_data_bytes,p.minimum_data_bytes,p.preferred_reduced,q(&p.reason),layout));
         let commands = self
             .commands
             .iter()
@@ -154,7 +189,7 @@ impl Report {
             .join(",");
         let d = &self.target;
         format!(
-            r#"{{"run_id":{},"timestamp_unix":{},"os":{},"source":{},"target":{{"path":{},"kernel":{},"major_minor":{},"model":{},"serial":{},"wwn":{},"bytes":{},"type":{},"transport":{},"logical_sector":{},"physical_sector":{},"readonly":{},"raid_uuid":{}}},"mode":{},"controller":{},"raid":{},"boot":{},"checks":[{}],"layout":[{}],"commands":[{}],"complete":{},"passed":{}}}"#,
+            r#"{{"run_id":{},"timestamp_unix":{},"os":{},"source":{},"target":{{"path":{},"kernel":{},"major_minor":{},"model":{},"serial":{},"wwn":{},"bytes":{},"type":{},"transport":{},"logical_sector":{},"physical_sector":{},"readonly":{},"raid_uuid":{}}},"mode":{},"controller":{},"raid":{},"boot":{},"checks":[{}],"layout":[{}],"planning":{},"commands":[{}],"complete":{},"passed":{}}}"#,
             q(&self.id),
             self.timestamp,
             q(&self.os),
@@ -182,6 +217,7 @@ impl Report {
             q(&self.boot),
             checks,
             layout,
+            planning,
             commands,
             self.complete,
             self.passed()
@@ -208,7 +244,7 @@ pub fn view(
     mode: Mode,
     scroll: usize,
 ) -> crate::ui::ValidationView {
-    let summary = vec![
+    let mut summary = vec![
         "OS: Windows 11 IoT Enterprise LTSC".into(),
         disk.map(|d| {
             format!(
@@ -233,6 +269,22 @@ pub fn view(
         })
         .unwrap_or_default(),
     ];
+    if let Some(plan) = report.and_then(|r| r.plan.as_ref()) {
+        summary[0] = format!(
+            "Profile: {} | Data: {}",
+            plan.selected_profile,
+            plan.data_mode.name()
+        );
+        summary[2] = format!(
+            "C: {:.2} GiB | D: {}",
+            plan.planned_windows_bytes as f64 / 1073741824.0,
+            if plan.data_mode == DataMode::None {
+                "None".into()
+            } else {
+                format!("{:.2} GiB", plan.planned_data_bytes as f64 / 1073741824.0)
+            }
+        );
+    }
     let mut rows = Vec::new();
     for c in checks {
         let color = match c.status {
@@ -255,9 +307,33 @@ pub fn view(
             format!("Controller: {} | RAID: {}", r.controller, r.raid),
             0xa9bfd9,
         ));
-        for p in &r.layout {
+        if let Some(plan) = &r.plan {
             rows.push((
-                format!("{}: sectors {} - {}", p.name, p.start, p.end),
+                format!(
+                    "Preferred C: {:.2} GiB",
+                    plan.preferred_windows_bytes as f64 / 1073741824.0
+                ),
+                0xa9bfd9,
+            ));
+            for p in &plan.partitions {
+                if p.number == 1 || p.number == 2 || p.number == 4 {
+                    rows.push((
+                        format!("{}: {:.0} MiB", p.name, p.size_bytes as f64 / 1048576.0),
+                        0xa9bfd9,
+                    ));
+                }
+            }
+            if plan.data_mode == DataMode::None {
+                rows.push(("No separate Data partition".into(), 0xa9bfd9));
+            }
+            if plan.preferred_reduced {
+                rows.push((plan.reason.clone(), 0xffbf55));
+            }
+            rows.push((
+                format!(
+                    "Partition plan: {}",
+                    if r.passed() { "PASSED" } else { "REVIEW" }
+                ),
                 0xa9bfd9,
             ));
         }
@@ -865,7 +941,8 @@ pub fn run(
             raid: String::new(),
             boot: String::new(),
             checks: Vec::new(),
-            layout: Vec::new(),
+            plan: None,
+            data_mode: None,
             commands: Vec::new(),
             complete: false,
         },
@@ -914,6 +991,7 @@ pub fn run(
         },
     );
     s.report.boot = "UEFI required".into();
+    let image = image_catalog::load(&request.image_root);
     s.check(
         "tools",
         "Required utilities",
@@ -922,18 +1000,16 @@ pub fn run(
         "validation tools installed",
         || {
             let required = [
-                "lsblk",
-                "findmnt",
-                "blockdev",
-                "sgdisk",
-                "ntfsclone",
-                "swapon",
-                "wipefs",
-                "id",
-                "uname",
-                "free",
-                "df",
+                "lsblk", "findmnt", "blockdev", "sgdisk", "swapon", "wipefs", "id", "uname",
+                "free", "df",
             ];
+            let mut required = required.to_vec();
+            if image
+                .as_ref()
+                .is_ok_and(|i| i.policy.data_mode == DataMode::RestoreBackup)
+            {
+                required.push("ntfsclone");
+            }
             let missing = required
                 .iter()
                 .filter(|n| !available(n))
@@ -952,7 +1028,7 @@ pub fn run(
         false,
         "optional tools available",
         || {
-            let missing = [
+            let mut future = vec![
                 "blkid",
                 "dd",
                 "ntfsresize",
@@ -964,11 +1040,17 @@ pub fn run(
                 "udevadm",
                 "sha256sum",
                 "lspci",
-                "mkfs.ntfs",
-            ]
-            .into_iter()
-            .filter(|n| !available(n))
-            .collect::<Vec<_>>();
+            ];
+            if image
+                .as_ref()
+                .is_ok_and(|i| i.policy.data_mode == DataMode::CreateEmpty)
+            {
+                future.push("mkfs.ntfs");
+            }
+            let missing = future
+                .into_iter()
+                .filter(|n| !available(n))
+                .collect::<Vec<_>>();
             if !missing.is_empty() {
                 return Err(format!(
                     "conditional/future tools missing: {}",
@@ -1017,17 +1099,17 @@ pub fn run(
             Ok(format!("{n} bytes"))
         },
     );
-    let image = image_catalog::load(&request.image_root);
     s.check(
         "manifest",
         "Image manifest",
         "Source",
         true,
-        "valid version 1 manifest",
+        "valid supported manifest",
         || image.as_ref().map(|i| i.os.clone()).map_err(Clone::clone),
     );
     let mut safe_report_root = None;
     if let Ok(mut image) = image {
+        s.report.data_mode = Some(image.policy.data_mode);
         s.report.os = image.os.clone();
         s.report.source = format!(
             "{} | {} {} | required drivers: {}",
@@ -1072,7 +1154,10 @@ pub fn run(
             },
         );
         let raw = image_catalog::checked_file(&image, &image.raw, image.raw_bytes);
-        let backup = image_catalog::checked_file(&image, &image.backup, image.backup_bytes);
+        let backup = image
+            .backup
+            .as_ref()
+            .map(|b| image_catalog::checked_file(&image, &b.filename, b.bytes));
         s.check(
             "raw-file",
             "RAW image size and readability",
@@ -1085,19 +1170,27 @@ pub fn run(
                     .map_err(Clone::clone)
             },
         );
-        s.check(
-            "backup-file",
-            "NTFSCLONE size and readability",
-            "Source",
-            true,
-            &image.backup_bytes.to_string(),
-            || {
-                backup
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .map_err(Clone::clone)
-            },
-        );
+        if let Some(backup) = &backup {
+            s.check(
+                "backup-file",
+                "NTFSCLONE size and readability",
+                "Source",
+                true,
+                "recorded backup size",
+                || {
+                    backup
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .map_err(Clone::clone)
+                },
+            );
+        } else {
+            s.skipped(
+                "backup-file",
+                "NTFSCLONE size and readability",
+                "Not required by selected Data provisioning mode",
+            );
+        }
         let mut source_attributes = None;
         s.check(
             "gpt",
@@ -1115,21 +1208,29 @@ pub fn run(
                 p.attributes = Some(flag);
             }
         }
-        s.check(
-            "ntfsclone",
-            "NTFSCLONE integrity",
-            "Source",
-            true,
-            "read-only no-action verification",
-            || {
-                let p = backup
-                    .as_ref()
-                    .map_err(Clone::clone)?
-                    .to_str()
-                    .ok_or("invalid backup path")?;
-                verify_ntfsclone(r, p)
-            },
-        );
+        if let Some(backup) = &backup {
+            s.check(
+                "ntfsclone",
+                "NTFSCLONE integrity",
+                "Source",
+                true,
+                "read-only no-action verification",
+                || {
+                    let p = backup
+                        .as_ref()
+                        .map_err(Clone::clone)?
+                        .to_str()
+                        .ok_or("invalid backup path")?;
+                    verify_ntfsclone(r, p)
+                },
+            );
+        } else {
+            s.skipped(
+                "ntfsclone",
+                "NTFSCLONE integrity",
+                "Not required by selected Data provisioning mode",
+            );
+        }
         if request.mode == Mode::Full {
             s.check(
                 "sha-raw",
@@ -1145,22 +1246,32 @@ pub fn run(
                     )
                 },
             );
-            s.check(
-                "sha-data",
-                "Backup SHA-256",
-                "Integrity",
-                true,
-                "recorded checksum",
-                || {
-                    checksum(
-                        r,
-                        backup.as_ref().map_err(Clone::clone)?,
-                        image.backup_sha.as_deref(),
-                    )
-                },
-            );
         } else {
             s.skipped("sha256", "SHA-256 verification", "QUICK mode");
+        }
+        if let Some(backup) = &backup {
+            if request.mode == Mode::Full {
+                s.check(
+                    "sha-data",
+                    "Backup SHA-256",
+                    "Integrity",
+                    true,
+                    "recorded checksum",
+                    || {
+                        checksum(
+                            r,
+                            backup.as_ref().map_err(Clone::clone)?,
+                            image.backup.as_ref().and_then(|b| b.sha.as_deref()),
+                        )
+                    },
+                );
+            }
+        } else {
+            s.skipped(
+                "sha-data",
+                "Backup SHA-256",
+                "Not required by selected Data provisioning mode",
+            );
         }
         let nodes = disk::topology(r);
         let mut current = None;
@@ -1187,9 +1298,11 @@ pub fn run(
             || {
                 let nodes = nodes.as_ref().map_err(Clone::clone)?;
                 let raw = raw.as_ref().map_err(Clone::clone)?;
-                let backup = backup.as_ref().map_err(Clone::clone)?;
-                let protected =
-                    disk::protected(r, nodes, &[Path::new("/"), &image.root, raw, backup])?;
+                let mut refs = vec![Path::new("/"), image.root.as_path(), raw.as_path()];
+                if let Some(backup) = &backup {
+                    refs.push(backup.as_ref().map_err(Clone::clone)?.as_path());
+                }
+                let protected = disk::protected(r, nodes, &refs)?;
                 if !disk::eligible(nodes, &protected)
                     .iter()
                     .any(|d| d.path == request.target.path)
@@ -1335,6 +1448,7 @@ pub fn run(
             s.check("hardware-health","Hardware RAID member health","Storage",false,"controller health visibility",||
                 Err("Hardware RAID member health could not be verified through the logical disk".into()));
         }
+        let mut plan = None;
         s.check(
             "plan",
             "Proposed partition layout",
@@ -1342,34 +1456,20 @@ pub fn run(
             true,
             "aligned non-overlapping GPT layout",
             || {
-                let layout = crate::partition_plan::plan(
-                    request.target.bytes,
+                let target = current.as_ref().ok_or("target identity unavailable")?;
+                let result = crate::partition_plan::plan(
+                    target.bytes,
                     image.sector,
                     image.raw_bytes,
                     &image.partitions,
                     &image.policy,
                 )?;
-                Ok(layout
-                    .iter()
-                    .map(|p| p.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "))
+                let description = result.reason.clone();
+                plan = Some(result);
+                Ok(description)
             },
         );
-        if s.report
-            .checks
-            .last()
-            .is_some_and(|c| c.status == Status::Passed)
-        {
-            s.report.layout = crate::partition_plan::plan(
-                request.target.bytes,
-                image.sector,
-                image.raw_bytes,
-                &image.partitions,
-                &image.policy,
-            )
-            .unwrap_or_default();
-        }
+        s.report.plan = plan;
         if safe && mounted && !cancel.load(Ordering::Relaxed) {
             safe_report_root = Some(image.root);
         }
