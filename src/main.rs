@@ -380,7 +380,7 @@ mod platform {
             );
             let gc = XCreateGC(d, w, 0, null_mut());
             let mut design = super::ui::render();
-            let mut _selected: Option<std::path::PathBuf> = None;
+            let mut step = 0usize;
             let mut disks = Vec::new();
             let mut target: Option<usize> = None;
             let mut expanded = false;
@@ -418,42 +418,50 @@ mod platform {
                                 (button.x as f64 - (width as f64 - 1200.0 * scale) / 2.0) / scale;
                             let py =
                                 (button.y as f64 - (height as f64 - 760.0 * scale) / 2.0) / scale;
-                            if button.button == 1
-                                && (506.0..694.0).contains(&px)
-                                && (502.0..551.0).contains(&py)
-                                && !expanded
+                            if step == 0
+                                && button.button == 1
+                                && (350.0..850.0).contains(&px)
+                                && (400.0..550.0).contains(&py)
                             {
-                                if let Some(path) = super::chooser::open() {
-                                    _selected = Some(path);
-                                    disks = super::chooser::devices();
-                                    target = None;
-                                    offset = 0;
-                                }
-                            } else if button.button == 1
-                                && (480.0..980.0).contains(&px)
-                                && (651.0..699.0).contains(&py)
-                                && _selected.is_some()
+                                disks = super::chooser::devices();
+                                step = 1;
+                            } else if step == 1
+                                && button.button == 1
+                                && (350.0..850.0).contains(&px)
+                                && (458.0..506.0).contains(&py)
                             {
                                 expanded = !expanded;
-                            } else if expanded && (button.button == 4 || button.button == 5) {
+                            } else if step == 1
+                                && expanded
+                                && (button.button == 4 || button.button == 5)
+                            {
                                 if button.button == 4 {
                                     offset = offset.saturating_sub(1);
                                 } else {
                                     offset = (offset + 1).min(disks.len().saturating_sub(6));
                                 }
-                            } else if expanded && button.button == 1 {
+                            } else if step == 1 && expanded && button.button == 1 {
                                 let count = disks.len().saturating_sub(offset).min(6);
-                                let top = 645.0 - count.max(1) as f64 * 38.0;
-                                if (480.0..980.0).contains(&px) && py >= top && py < 645.0 {
-                                    let index = offset + ((py - top) / 38.0) as usize;
-                                    if index < disks.len() {
-                                        target = Some(index);
-                                    }
+                                if (350.0..850.0).contains(&px)
+                                    && py >= 510.0
+                                    && py < 510.0 + count as f64 * 38.0
+                                {
+                                    target = Some(offset + ((py - 510.0) / 38.0) as usize);
                                 }
                                 expanded = false;
+                            } else if step == 1
+                                && button.button == 1
+                                && !expanded
+                                && target.is_some()
+                                && (494.0..706.0).contains(&px)
+                                && (538.0..587.0).contains(&py)
+                            {
+                                step = 2;
                             }
-                            if _selected.is_some() {
-                                design = super::ui::render_home(&disks, target, expanded, offset);
+                            // Validate is intentionally inactive for now.
+                            if step != 0 {
+                                design =
+                                    super::ui::render_home(step, &disks, target, expanded, offset);
                                 XClearArea(d, w, 0, 0, 0, 0, 1);
                             }
                         }
@@ -533,11 +541,6 @@ mod platform {
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 fn main() {
-    #[cfg(target_os = "linux")]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--file-chooser")) {
-        chooser::run_dialog();
-        return;
-    }
     platform::run();
 }
 

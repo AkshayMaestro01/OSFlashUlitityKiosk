@@ -36,3 +36,19 @@ atlas = Image.new('L', (cw, ch * 95))
 for i in range(95):
  ImageDraw.Draw(atlas).text((0, i*ch), chr(i+32), font=font, fill=255, anchor='lt')
 Path('assets/ascii.alpha').write_bytes(struct.pack('<HH', cw, ch)+atlas.tobytes())
+
+items_extra = {
+ 'validate': ('Validate', 19, False),
+ 'four': ('4', 19, True),
+ 'iot': ('Windows 11 IoT Enterprise', 25, True),
+ 'targetbutton': ('Select Target Disk', 20, True),
+ 'validatebutton': ('Validate', 20, True),
+ 'imagelabel': ('Selected image', 17, True),
+ 'diskselectedlabel': ('Selected target disk', 17, True),
+}
+for name, (text, size, bold) in items_extra.items():
+ font = ImageFont.truetype('C:/Windows/Fonts/' + ('segoeuib.ttf' if bold else 'segoeui.ttf'), size * SCALE)
+ box = font.getbbox(text)
+ im = Image.new('L', (box[2]-box[0]+2, box[3]-box[1]+2))
+ ImageDraw.Draw(im).text((1-box[0], 1-box[1]), text, fill=255, font=font)
+ Path('assets', name+'.alpha').write_bytes(struct.pack('<HH', *im.size)+im.tobytes())

@@ -51,16 +51,9 @@ cargo run --locked
 Install Rust through rustup first if Cargo is unavailable. The release binary is produced by `cargo build --release --locked` under `target/release/`.
 
 
-## Ubuntu kiosk file chooser
 
-On Linux, Browse files opens a fullscreen GTK 3 chooser starting at `/mnt/usb-data`. All files, including hidden entries, are visible. Only regular .img files inside the mounted DATA partition can be selected. Extension matching is case-insensitive. Cancel leaves the current selection unchanged. The selected path is held in memory and no disk writes are performed.
+## Ubuntu kiosk workflow
 
-Install the GTK 3 runtime on Ubuntu 24.04 if needed:
+The home screen has four stages. Click the Windows 11 IoT Enterprise card to continue to disk selection. Choose a whole disk from the dropdown and click Select Target Disk to reach Validate. Validate is currently inactive. Flashing is not implemented.
 
-```bash
-sudo apt-get update
-sudo apt-get install -y libgtk-3-0t64
-findmnt /mnt/usb-data
-```
-
-Mount DATA at `/mnt/usb-data` before starting the kiosk. The chooser requires the existing X11 display and X authority environment used by the kiosk service. If GTK is unavailable or DATA is unmounted, the chooser exits and logs an error to the service journal. Inspect it with `journalctl -u os-flash-kiosk.service -b`.
+The DATA partition must be mounted separately by the kiosk system configuration. The card currently selects the named image conceptually and does not resolve or verify an image file. Disk enumeration uses lsblk.

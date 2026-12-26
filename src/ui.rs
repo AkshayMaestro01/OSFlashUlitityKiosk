@@ -173,46 +173,25 @@ impl Canvas {
             }
         }
     }
-
-    fn dashed(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        let r = 13.0;
-        for i in 0..((w - 2.0 * r) / 13.0) as i32 {
-            let a = x + r + i as f32 * 13.0;
-            self.line(a, y, a + 7.0, y, 2.0, BLUE);
-            self.line(a, y + h, a + 7.0, y + h, 2.0, BLUE);
-        }
-        for i in 0..((h - 2.0 * r) / 13.0) as i32 {
-            let a = y + r + i as f32 * 13.0;
-            self.line(x, a, x, a + 7.0, 2.0, BLUE);
-            self.line(x + w, a, x + w, a + 7.0, 2.0, BLUE);
-        }
-        for (cx, cy, start) in [
-            (x + r, y + r, PI),
-            (x + w - r, y + r, 1.5 * PI),
-            (x + w - r, y + h - r, 0.0),
-            (x + r, y + h - r, 0.5 * PI),
-        ] {
-            self.ellipse(cx, cy, r, r, 2.0, BLUE, start, start + PI / 2.0);
-        }
-    }
 }
 
 pub fn render() -> Vec<u32> {
-    render_state(false, &[], None, false, 0)
+    render_state(0, &[], None, false, 0)
 }
 
 #[cfg(target_os = "linux")]
 pub fn render_home(
+    step: usize,
     disks: &[(String, String)],
     selected: Option<usize>,
     expanded: bool,
     offset: usize,
 ) -> Vec<u32> {
-    render_state(true, disks, selected, expanded, offset)
+    render_state(step, disks, selected, expanded, offset)
 }
 
 fn render_state(
-    image_selected: bool,
+    step: usize,
     disks: &[(String, String)],
     selected: Option<usize>,
     expanded: bool,
@@ -255,149 +234,137 @@ fn render_state(
         MUTED,
         true,
     );
-    c.line(360.0, 270.0, 840.0, 270.0, 2.5, 0x345a81);
-    c.line(
-        360.0,
-        270.0,
-        if selected.is_some() {
-            840.0
-        } else if image_selected {
-            600.0
-        } else {
-            360.0
-        },
-        270.0,
-        2.5,
-        BLUE,
-    );
-    c.rect(342.0, 252.0, 36.0, 36.0, 18.0, BLUE);
-    c.outline(582.0, 252.0, 36.0, 36.0, 18.0, 2.0, 0x527ba6, CARD);
-    c.outline(822.0, 252.0, 36.0, 36.0, 18.0, 2.0, 0x527ba6, CARD);
-    c.text(
+    let positions = [315.0, 505.0, 695.0, 885.0];
+    let numbers: [&[u8]; 4] = [
         include_bytes!("../assets/one.alpha"),
-        360,
-        260,
-        0xffffff,
-        true,
-    );
-    c.text(include_bytes!("../assets/two.alpha"), 600, 260, WHITE, true);
-    c.text(
+        include_bytes!("../assets/two.alpha"),
         include_bytes!("../assets/three.alpha"),
-        840,
-        260,
-        WHITE,
-        true,
-    );
-    c.text(
+        include_bytes!("../assets/four.alpha"),
+    ];
+    let labels: [&[u8]; 4] = [
         include_bytes!("../assets/step1.alpha"),
-        360,
-        297,
-        BLUE,
-        true,
-    );
-    c.text(
         include_bytes!("../assets/choose.alpha"),
-        600,
-        297,
-        MUTED,
-        true,
-    );
-    c.text(
+        include_bytes!("../assets/validate.alpha"),
         include_bytes!("../assets/flash.alpha"),
-        840,
-        297,
-        MUTED,
-        true,
-    );
-    c.dashed(218.0, 337.0, 764.0, 249.0);
-    // Document icon
-    let color = 0x58bcff;
-    for (x1, y1, x2, y2) in [
-        (580., 362., 607., 362.),
-        (607., 362., 620., 375.),
-        (620., 375., 620., 407.),
-        (620., 407., 580., 407.),
-        (580., 407., 580., 362.),
-        (607., 362., 607., 375.),
-        (607., 375., 620., 375.),
-        (588., 385., 610., 385.),
-        (588., 394., 605., 394.),
-    ] {
-        c.line(x1, y1, x2, y2, 2.5, color);
+    ];
+    c.line(315.0, 270.0, 885.0, 270.0, 2.5, 0x345a81);
+    c.line(315.0, 270.0, positions[step.min(3)], 270.0, 2.5, BLUE);
+    for i in 0..4 {
+        let x = positions[i];
+        c.outline(
+            x - 18.0,
+            252.0,
+            36.0,
+            36.0,
+            18.0,
+            2.0,
+            0x527ba6,
+            if i <= step { 0x008ef0 } else { CARD },
+        );
+        c.text(numbers[i], x as i32, 260, WHITE, true);
+        c.text(
+            labels[i],
+            x as i32,
+            297,
+            if i == step { BLUE } else { MUTED },
+            true,
+        );
     }
-    c.text(
-        include_bytes!("../assets/select.alpha"),
-        600,
-        422,
-        WHITE,
-        true,
-    );
-    c.text(
-        include_bytes!("../assets/hint.alpha"),
-        600,
-        461,
-        MUTED,
-        true,
-    );
-    c.rect(506.0, 502.0, 188.0, 49.0, 9.0, 0x008ef0);
-    c.text(
-        include_bytes!("../assets/browse.alpha"),
-        600,
-        515,
-        0xffffff,
-        true,
-    );
-    c.line(219.0, 612.0, 981.0, 612.0, 1.2, 0x345575);
-    c.text(
-        if image_selected {
-            include_bytes!("../assets/selected.alpha").as_slice()
-        } else {
-            include_bytes!("../assets/status.alpha").as_slice()
-        },
-        219,
-        632,
-        MUTED,
-        false,
-    );
-    c.disk(230.0, 682.0, 0.5, MUTED);
-    c.text(
-        include_bytes!("../assets/disklabel.alpha"),
-        249,
-        674,
-        MUTED,
-        false,
-    );
-    c.outline(480.0, 651.0, 500.0, 48.0, 8.0, 1.5, 0x396a98, 0x081b33);
-    let caption = selected
-        .and_then(|i| disks.get(i))
-        .map(|d| d.1.as_str())
-        .unwrap_or(if image_selected {
-            "Choose a disk"
-        } else {
-            "Select image first"
-        });
-    c.mono(
-        caption,
-        494,
-        662,
-        if image_selected { WHITE } else { MUTED },
-        40,
-    );
-    c.line(953.0, 671.0, 960.0, 678.0, 2.0, BLUE);
-    c.line(960.0, 678.0, 967.0, 671.0, 2.0, BLUE);
-    if expanded {
-        let count = disks.len().saturating_sub(offset).min(6);
-        let top = 645.0 - count.max(1) as f32 * 38.0;
-        c.outline(480.0, top, 500.0, 645.0 - top, 7.0, 1.5, 0x396a98, 0x102b49);
-        if count == 0 {
-            c.mono("No disks found", 494, top as i32 + 7, MUTED, 40);
-        }
-        for i in 0..count {
-            let y = top + i as f32 * 38.0;
-            if selected == Some(offset + i) {
-                c.rect(483.0, y + 2.0, 494.0, 34.0, 4.0, 0x174c78);
+    match step {
+        0 => {
+            c.outline(350.0, 400.0, 500.0, 150.0, 16.0, 2.0, BLUE, 0x102d50);
+            // Windows-style four-pane icon.
+            for (x, y) in [(579., 421.), (602., 421.), (579., 444.), (602., 444.)] {
+                c.rect(x, y, 19.0, 19.0, 2.0, BLUE);
             }
-            c.mono(&disks[offset + i].1, 494, y as i32 + 7, WHITE, 40);
+            c.text(include_bytes!("../assets/iot.alpha"), 600, 487, WHITE, true);
+        }
+        1 => {
+            c.text(
+                include_bytes!("../assets/imagelabel.alpha"),
+                350,
+                365,
+                MUTED,
+                false,
+            );
+            c.mono("Windows 11 IoT Enterprise", 350, 394, WHITE, 40);
+            c.text(
+                include_bytes!("../assets/disklabel.alpha"),
+                350,
+                429,
+                MUTED,
+                false,
+            );
+            c.outline(350.0, 458.0, 500.0, 48.0, 8.0, 1.5, 0x396a98, 0x081b33);
+            let caption = selected
+                .and_then(|i| disks.get(i))
+                .map(|d| d.1.as_str())
+                .unwrap_or("Choose a disk");
+            c.mono(caption, 364, 470, WHITE, 40);
+            c.line(823.0, 478.0, 830.0, 485.0, 2.0, BLUE);
+            c.line(830.0, 485.0, 837.0, 478.0, 2.0, BLUE);
+            c.rect(
+                494.0,
+                538.0,
+                212.0,
+                49.0,
+                9.0,
+                if selected.is_some() {
+                    0x008ef0
+                } else {
+                    0x29435e
+                },
+            );
+            c.text(
+                include_bytes!("../assets/targetbutton.alpha"),
+                600,
+                551,
+                if selected.is_some() { WHITE } else { MUTED },
+                true,
+            );
+            if expanded {
+                let count = disks.len().saturating_sub(offset).min(6);
+                let height = count.max(1) as f32 * 38.0;
+                c.outline(350.0, 510.0, 500.0, height, 7.0, 1.5, 0x396a98, 0x102b49);
+                if count == 0 {
+                    c.mono("No disks found", 364, 517, MUTED, 40);
+                }
+                for i in 0..count {
+                    let y = 510 + i as i32 * 38;
+                    if selected == Some(offset + i) {
+                        c.rect(353.0, y as f32 + 2.0, 494.0, 34.0, 4.0, 0x174c78);
+                    }
+                    c.mono(&disks[offset + i].1, 364, y + 7, WHITE, 40);
+                }
+            }
+        }
+        _ => {
+            c.text(
+                include_bytes!("../assets/imagelabel.alpha"),
+                350,
+                365,
+                MUTED,
+                false,
+            );
+            c.mono("Windows 11 IoT Enterprise", 350, 394, WHITE, 40);
+            c.text(
+                include_bytes!("../assets/diskselectedlabel.alpha"),
+                350,
+                437,
+                MUTED,
+                false,
+            );
+            if let Some((_, name)) = selected.and_then(|i| disks.get(i)) {
+                c.mono(name, 350, 467, WHITE, 40);
+            }
+            c.rect(506.0, 538.0, 188.0, 49.0, 9.0, 0x008ef0);
+            c.text(
+                include_bytes!("../assets/validatebutton.alpha"),
+                600,
+                551,
+                WHITE,
+                true,
+            );
         }
     }
     c.pixels
