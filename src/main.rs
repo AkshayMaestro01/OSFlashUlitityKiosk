@@ -13,6 +13,9 @@ mod command_runner;
 mod disk;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod flash;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod image_catalog;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -416,6 +419,14 @@ mod platform {
             let mut expanded = false;
             let mut offset: usize = 0;
             let mut manager = Manager::new();
+            use super::flash::{
+                self,
+                service::{Event as FlashEvent, Manager as FlashManager},
+            };
+            let mut flasher = FlashManager::new();
+            let mut confirmed = false;
+            let mut flash_view: Option<super::ui::FlashView> = None;
+            let mut artifact: Option<std::path::PathBuf> = None;
             let mut checks: Vec<validation::Check> = Vec::new();
             let mut report: Option<validation::Report> = None;
             let mut mode = Mode::Quick;
@@ -433,6 +444,18 @@ mod platform {
                         mode,
                         scroll,
                     );
+                    if step == 3 {
+                        view.flash = flash_view.as_ref().map(|f| super::ui::FlashView {
+                            confirmed: f.confirmed,
+                            busy: f.busy,
+                            completed: f.completed,
+                            failed: f.failed,
+                            status: f.status.clone(),
+                            detail: f.detail.clone(),
+                            progress: f.progress.clone(),
+                            stages: f.stages.clone(),
+                        });
+                    }
                     if step == 1 && !discovery_error.is_empty() {
                         view.progress = discovery_error.clone();
                     }
@@ -474,6 +497,91 @@ mod platform {
                     }
                     changed = true;
                 }
+                for event in flasher.poll() {
+                    if let Some(v) = flash_view.as_mut() {
+                        match event {
+                            FlashEvent::Progress(p) => {
+                                v.status = p.stage.name().into();
+                                v.progress = if let Some(total) = p.total {
+                                    let seconds = (p.elapsed_ms as f64 / 1000.0).max(0.001);
+                                    let speed = p.bytes as f64 / seconds;
+                                    let eta = if speed > 0.0 {
+                                        total.saturating_sub(p.bytes) as f64 / speed
+                                    } else {
+                                        0.0
+                                    };
+                                    format!(
+                                        "{:.1}% | {} / {} bytes | {:.1} MiB/s | ETA {:.0}s",
+                                        100.0 * p.bytes as f64 / total.max(1) as f64,
+                                        p.bytes,
+                                        total,
+                                        speed / 1048576.0,
+                                        eta
+                                    )
+                                } else {
+                                    "Working...".into()
+                                };
+                                v.stages.insert(0, p.stage.name().into());
+                                v.stages.dedup();
+                                v.stages.truncate(5);
+                            }
+                            FlashEvent::Done(outcome, record) => {
+                                v.busy = false;
+                                v.completed = outcome.stage == flash::Stage::Completed;
+                                v.failed = !v.completed;
+                                artifact = record.as_ref().map(|(_, p)| p.clone());
+                                if v.completed {
+                                    v.status = "OS installation completed successfully.".into();
+                                    v.detail = outcome.reason.unwrap_or_else(|| "Offline installation verification completed. Windows will complete its first-boot checks when powered on.".into());
+                                    if let Some(r) = report.as_ref() {
+                                        if let Some(plan) = r.plan.as_ref() {
+                                            v.stages = vec![
+                                                r.os.clone(),
+                                                format!("Target: {} {}", r.target.path, r.target.model),
+                                                format!("Windows C {:.2} GiB | Data D {:.2} GiB", plan.planned_windows_bytes as f64 / 1073741824.0, plan.planned_data_bytes as f64 / 1073741824.0),
+                                                format!("Recovery: partition 5 | {}", plan.data_mode.name()),
+                                                "Offline verification complete; WinRE check pending".into(),
+                                            ];
+                                        }
+                                    }
+                                    v.progress = record
+                                        .map(|(id, _)| format!("Report: {id}"))
+                                        .unwrap_or_default();
+                                } else {
+                                    v.status = if outcome.modified {
+                                        "Installation incomplete"
+                                    } else {
+                                        "Preflight failed"
+                                    }
+                                    .into();
+                                    v.detail =
+                                        outcome.reason.unwrap_or_else(|| "Unknown failure".into());
+                                    v.progress = if outcome.modified {
+                                        "Target may be unbootable. Review the journal.".into()
+                                    } else {
+                                        "No target write started.".into()
+                                    };
+                                }
+                            }
+                            FlashEvent::Shutdown(result) => {
+                                v.busy = false;
+                                v.status = if result.is_ok() {
+                                    "Shutdown requested"
+                                } else {
+                                    "Shutdown failed - retry available"
+                                }
+                                .into();
+                                if let Err(e) = result {
+                                    v.detail = e;
+                                }
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+                if changed && step == 3 {
+                    redraw!(false);
+                }
                 if changed && step == 2 {
                     redraw!(false);
                 }
@@ -513,6 +621,8 @@ mod platform {
                         let px = (input.x as f64 - (width as f64 - 1200.0 * scale) / 2.0) / scale;
                         let py = (input.y as f64 - (height as f64 - 760.0 * scale) / 2.0) / scale;
                         let back = step > 0
+                            && (step != 3
+                                || flash_view.as_ref().is_some_and(|v| !v.busy && !v.completed))
                             && (219.0..267.0).contains(&px)
                             && (655.0..697.0).contains(&py);
                         let card = step == 0
@@ -538,6 +648,30 @@ mod platform {
                             && !manager.running()
                             && (770.0..935.0).contains(&px)
                             && (655.0..697.0).contains(&py);
+                        let confirm_box = step == 3
+                            && flash_view
+                                .as_ref()
+                                .is_some_and(|v| !v.busy && !v.completed && !v.failed)
+                            && (300.0..570.0).contains(&px)
+                            && (580.0..615.0).contains(&py);
+                        let start_flash = step == 3
+                            && confirmed
+                            && flash_view
+                                .as_ref()
+                                .is_some_and(|v| !v.busy && !v.completed && !v.failed)
+                            && (590.0..880.0).contains(&px)
+                            && (620.0..662.0).contains(&py);
+                        let cancel_preflight = step == 3
+                            && flash_view.as_ref().is_some_and(|v| {
+                                v.busy && v.status == flash::Stage::PreflightValidation.name()
+                            })
+                            && (590.0..880.0).contains(&px)
+                            && (620.0..662.0).contains(&py);
+                        let shutdown = step == 3
+                            && artifact.is_some()
+                            && flash_view.as_ref().is_some_and(|v| v.completed && !v.busy)
+                            && (590.0..880.0).contains(&px)
+                            && (620.0..662.0).contains(&py);
                         let count = disks.len().saturating_sub(offset).min(6);
                         let option = step == 1
                             && expanded
@@ -552,7 +686,11 @@ mod platform {
                                 || validate
                                 || next
                                 || mode_button
-                                || option;
+                                || option
+                                || confirm_box
+                                || start_flash
+                                || shutdown
+                                || cancel_preflight;
                             if active != pointing {
                                 pointing = active;
                                 XDefineCursor(d, w, if active { hand } else { arrow });
@@ -560,12 +698,52 @@ mod platform {
                             continue;
                         }
                         let before = (step, target, expanded, offset, scroll, mode == Mode::Full);
-                        if input.button == 1 && back {
+                        if input.button == 1 && cancel_preflight {
+                            if flasher.cancel_preflight() {
+                                if let Some(v) = flash_view.as_mut() {
+                                    v.status = "Cancelling preflight".into();
+                                }
+                                redraw!(false);
+                            }
+                        } else if input.button == 1 && confirm_box {
+                            confirmed = !confirmed;
+                            if let Some(v) = flash_view.as_mut() {
+                                v.confirmed = confirmed;
+                            }
+                            redraw!(true);
+                        } else if input.button == 1 && start_flash {
+                            if let Some(r) = report.clone() {
+                                if flasher.start(r, confirmed).is_ok() {
+                                    if let Some(v) = flash_view.as_mut() {
+                                        v.busy = true;
+                                        v.status = "PreflightValidation".into();
+                                    }
+                                    confirmed = false;
+                                    redraw!(true);
+                                }
+                            }
+                        } else if input.button == 1 && shutdown {
+                            if let Some(path) = artifact.clone() {
+                                if let Some(v) = flash_view.as_mut() {
+                                    v.status = "Shutting down".into();
+                                    v.detail = flash::shutdown::instruction().into();
+                                    v.progress = "Then remove USB and power on manually.".into();
+                                    v.busy = true;
+                                }
+                                redraw!(false);
+                                let _ = flasher.shutdown(path);
+                            }
+                        } else if input.button == 1 && back {
                             if step >= 2 {
                                 manager.invalidate();
                                 checks.clear();
                                 report = None;
                                 scroll = 0;
+                            }
+                            if step == 3 {
+                                flash_view = None;
+                                confirmed = false;
+                                artifact = None;
                             }
                             step -= 1;
                             expanded = false;
@@ -624,6 +802,21 @@ mod platform {
                                 }
                             }
                         } else if input.button == 1 && next {
+                            confirmed = false;
+                            artifact = None;
+                            let r = report.as_ref().expect("validated report");
+                            let plan = r.plan.as_ref().expect("validated plan");
+                            flash_view=Some(super::ui::FlashView {
+                                confirmed:false,busy:false,completed:false,failed:false,
+                                status:flash::Stage::AwaitingConfirmation.name().into(),
+                                detail:"WARNING: All existing partitions and data on the selected target disk will be permanently overwritten.".into(),
+                                progress:format!("{} | {} | {} bytes | {}",r.target.path,r.target.model,r.target.bytes,plan.selected_profile),
+                                stages:vec![format!("{} | {}",r.os,plan.data_mode.name()),
+                                    format!("Serial/RAID: {} | {} | {}",r.target.serial,r.target.raid_uuid,r.target.kind),
+                                    format!("RAID: {}",r.raid),
+                                    "EFI | MSR | Windows C | Data D | Recovery".into(),
+                                    format!("C {:.2} GiB | D {:.2} GiB | Recovery 5",plan.planned_windows_bytes as f64/1073741824.0,plan.planned_data_bytes as f64/1073741824.0)],
+                            });
                             step = 3;
                         } else if input.button == 1 && mode_button {
                             mode = if mode == Mode::Quick {
@@ -734,9 +927,10 @@ mod platform {
                         previous_frame = Some((width, height, pixels));
                         animate = false;
                     }
-                    33 if (*(std::ptr::addr_of!(event).cast::<ClientMessage>())).data[0]
-                        as c_ulong
-                        == close =>
+                    33 if !flasher.running()
+                        && (*(std::ptr::addr_of!(event).cast::<ClientMessage>())).data[0]
+                            as c_ulong
+                            == close =>
                     {
                         break
                     }

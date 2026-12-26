@@ -126,6 +126,8 @@ pub fn load(root: &Path) -> Result<Image, String> {
             start: number(p, "start")?,
             end: number(p, "end")?,
             type_guid: string(p, "type_guid")?.to_ascii_uppercase(),
+            unique_guid: p.get("unique_guid").str().map(str::to_ascii_uppercase),
+            gpt_name: None,
             attributes: match p.get("attributes") {
                 Value::Null => None,
                 v => Some(v.u64().ok_or("invalid partition attributes")?),
@@ -157,7 +159,8 @@ pub fn load(root: &Path) -> Result<Image, String> {
     let policy = v.get("planning");
     match policy.get("partition_policy") {
         Value::Null => (),
-        Value::String(s) if s == "PRESERVE_WINDOWS_GPT" => (),
+        Value::String(s) if s == "EFI_MSR_WINDOWS_DATA_RECOVERY" || s == "PRESERVE_WINDOWS_GPT" => {
+        }
         _ => return Err("unsupported partition policy".into()),
     }
     let recovery_bytes = partitions[3]
@@ -195,22 +198,13 @@ pub fn load(root: &Path) -> Result<Image, String> {
         let mode = match string(data, "mode")?.as_str() {
             "RESTORE_BACKUP" => DataMode::RestoreBackup,
             "CREATE_EMPTY" => DataMode::CreateEmpty,
-            "NONE" => DataMode::None,
             _ => return Err("unsupported Data provisioning mode".into()),
         };
-        if mode != DataMode::None && string(data, "filesystem")? != "NTFS" {
+        if string(data, "filesystem")? != "NTFS" {
             return Err("unsupported Data filesystem".into());
         }
-        let label = if mode == DataMode::None {
-            "Data".into()
-        } else {
-            string(data, "label")?
-        };
-        let minimum = if mode == DataMode::None {
-            0
-        } else {
-            number(data, "minimum_partition_bytes")?
-        };
+        let label = string(data, "label")?;
+        let minimum = number(data, "minimum_partition_bytes")?;
         let profiles = policy
             .get("allocation_profiles")
             .array()

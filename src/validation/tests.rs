@@ -105,6 +105,7 @@ fn passes_report() -> Report {
             let i = f.image();
             partition_plan::plan(disk().bytes, 512, i.raw_bytes, &i.partitions, &i.policy).unwrap()
         }),
+        source_stamp: None,
         data_mode: Some(partition_plan::DataMode::CreateEmpty),
         commands: Vec::new(),
         complete: true,
@@ -472,8 +473,8 @@ fn gpt_valid_and_changed_layout() {
     let image = f.image();
     let table = "1 2048\n2 206848\n3 239616\n4 56862720\n";
     let mut outputs = vec![out("No problems found"), out(table)];
-    for (p, g) in image.partitions.iter().zip(&image.guids) {
-        outputs.push(out(&format!("Partition GUID code: {g}\nFirst sector: {}\nLast sector: {}\nAttribute flags: 0000000000000000\n",p.start,p.end)));
+    for (index, (p, g)) in image.partitions.iter().zip(&image.guids).enumerate() {
+        outputs.push(out(&format!("Partition GUID code: {g}\nPartition unique GUID: 11111111-2222-3333-4444-55555555555{index}\nPartition name: '{}'\nFirst sector: {}\nLast sector: {}\nAttribute flags: 0000000000000000\n",p.name,p.start,p.end)));
     }
     assert_eq!(
         gpt(&Mock::new(outputs), Path::new("image"), &image)
@@ -577,8 +578,8 @@ fn capacity_profiles_and_exact_boundaries() {
                 (2048, 206847),
                 (206848, 239615),
                 (239616, 168011775),
-                (168011776, 169326591),
-                (169326592, 250068991),
+                (168011776, 248754175),
+                (248754176, 250068991),
             ],
         ),
         (
@@ -587,8 +588,8 @@ fn capacity_profiles_and_exact_boundaries() {
                 (2048, 206847),
                 (206848, 239615),
                 (239616, 314812415),
-                (314812416, 316127231),
-                (316127232, 976680959),
+                (314812416, 975366143),
+                (975366144, 976680959),
             ],
         ),
     ] {
@@ -612,11 +613,6 @@ fn provisioning_modes_and_reduction() {
     assert_eq!(p.len(), 5);
     assert!(p.planned_data_bytes >= policy.data_min_bytes);
     assert!(partition_plan::plan(128035676160, 512, i.raw_bytes, &i.partitions, &policy).is_err());
-    policy.data_mode = DataMode::None;
-    let p = partition_plan::plan(128035676160, 512, i.raw_bytes, &i.partitions, &policy).unwrap();
-    assert_eq!(p.len(), 4);
-    assert_eq!(p.planned_data_bytes, 0);
-    assert!(p.valid());
     policy.data_mode = DataMode::CreateEmpty;
     policy.data_min_bytes = 50 * 1073741824;
     let p = partition_plan::plan(200000000000, 512, i.raw_bytes, &i.partitions, &policy).unwrap();
@@ -671,14 +667,13 @@ fn manifest_versions_modes_and_strictness() {
     let v1 = include_str!("../../examples/Windows11IoTEnterpriseLTSC/manifest.v1.json");
     let restore =
         include_str!("../../examples/Windows11IoTEnterpriseLTSC/manifest.restore-backup.json");
-    let none = include_str!("../../examples/Windows11IoTEnterpriseLTSC/manifest.none.json");
     let create = include_str!("../../examples/Windows11IoTEnterpriseLTSC/manifest.json");
     assert_eq!(
         replace_manifest(&f, v1).unwrap().policy.data_mode,
         partition_plan::DataMode::RestoreBackup
     );
     assert!(replace_manifest(&f, restore).unwrap().backup.is_some());
-    assert!(replace_manifest(&f, none).unwrap().backup.is_none());
+    assert!(replace_manifest(&f, &create.replace("CREATE_EMPTY", "NONE")).is_err());
     assert!(replace_manifest(&f, create).unwrap().backup.is_none());
     assert!(replace_manifest(&f, &create.replace("CREATE_EMPTY", "UNKNOWN")).is_err());
     assert!(replace_manifest(
@@ -711,35 +706,29 @@ fn mode_aware_progression_and_invalid_plans() {
     r.checks.pop();
     r.plan.as_mut().unwrap().partitions[0].end = u64::MAX;
     assert!(!r.passed());
-    for mode in [DataMode::RestoreBackup, DataMode::None] {
-        let mut r = passes_report();
-        let mut policy = i.policy.clone();
-        policy.data_mode = mode;
-        if mode == DataMode::RestoreBackup {
-            policy.data_min_bytes = 94876205056;
+    let mut r = passes_report();
+    let mut policy = i.policy.clone();
+    policy.data_mode = DataMode::RestoreBackup;
+    policy.data_min_bytes = 94876205056;
+    r.plan = Some(
+        partition_plan::plan(r.target.bytes, 512, i.raw_bytes, &i.partitions, &policy).unwrap(),
+    );
+    r.data_mode = Some(DataMode::RestoreBackup);
+    r.mode = Mode::Full;
+    let mut c = r.checks[0].clone();
+    c.id = "sha-raw".into();
+    r.checks.push(c);
+    assert!(!r.passed());
+    for c in &mut r.checks {
+        if matches!(c.id.as_str(), "backup-file" | "ntfsclone" | "sha-data") {
+            c.mandatory = true;
+            c.status = Status::Passed;
+            c.reason.clear();
         }
-        r.plan = Some(
-            partition_plan::plan(r.target.bytes, 512, i.raw_bytes, &i.partitions, &policy).unwrap(),
-        );
-        r.data_mode = Some(mode);
-        r.mode = Mode::Full;
-        let mut c = r.checks[0].clone();
-        c.id = "sha-raw".into();
-        r.checks.push(c);
-        if mode == DataMode::RestoreBackup {
-            assert!(!r.passed());
-            for c in &mut r.checks {
-                if matches!(c.id.as_str(), "backup-file" | "ntfsclone" | "sha-data") {
-                    c.mandatory = true;
-                    c.status = Status::Passed;
-                    c.reason.clear();
-                }
-            }
-        }
-        assert!(r.passed());
-        r.checks.retain(|c| c.id != "protection");
-        assert!(!r.passed());
     }
+    assert!(r.passed());
+    r.checks.retain(|c| c.id != "protection");
+    assert!(!r.passed());
 }
 #[test]
 fn backup_file_validation_and_report_json() {
@@ -757,4 +746,70 @@ fn backup_file_validation_and_report_json() {
         v.get("planning").get("selected_profile").str(),
         Some("256GB_PLUS")
     );
+}
+
+#[test]
+fn mandatory_layout_and_obsolete_plan_rejection() {
+    use partition_plan::{DataMode, Role};
+    let f = Fixture::new();
+    let mut i = f.image();
+    i.partitions[3].unique_guid = Some("11111111-2222-3333-4444-555555555555".into());
+    for mode in [DataMode::CreateEmpty, DataMode::RestoreBackup] {
+        i.policy.data_mode = mode;
+        if mode == DataMode::RestoreBackup {
+            i.policy.data_min_bytes = 94876205056;
+        }
+        let p =
+            partition_plan::plan(500061700096, 512, i.raw_bytes, &i.partitions, &i.policy).unwrap();
+        assert!(p.valid());
+        assert_eq!(p.len(), 5);
+        let w = p.partition(Role::Windows).unwrap();
+        let d = p.partition(Role::Data).unwrap();
+        let r = p.partition(Role::Recovery).unwrap();
+        assert_eq!(d.number, 4);
+        assert_eq!(r.number, 5);
+        assert_eq!(w.end + 1, d.start);
+        assert_eq!(d.end + 1, r.start);
+        assert_eq!(r.unique_guid, i.partitions[3].unique_guid);
+        assert_eq!(r.size_bytes, 673185792);
+        assert_eq!(r.end, 976680959);
+        assert_eq!(
+            d.operation,
+            if mode == DataMode::CreateEmpty {
+                "Create empty Data"
+            } else {
+                "Restore Data backup"
+            }
+        );
+        let mut old = p.clone();
+        old.partitions.swap(3, 4);
+        assert!(!old.valid());
+        let mut old = p.clone();
+        old.planner_version = 1;
+        assert!(!old.valid());
+        let mut gap = p.clone();
+        gap.partitions[3].start += 2048;
+        assert!(!gap.valid());
+    }
+}
+
+#[test]
+fn flash_authorization_rejects_changed_inputs() {
+    let mut approved = passes_report();
+    approved.source_stamp = Some(crate::flash::test_stamp(1));
+    assert!(approved.passed());
+    assert!(crate::flash::authorize(true, &approved, &approved).is_ok());
+    assert!(crate::flash::authorize(false, &approved, &approved).is_err());
+    let mut fresh = approved.clone();
+    fresh.target.serial.push('x');
+    assert!(crate::flash::authorize(true, &approved, &fresh).is_err());
+    fresh = approved.clone();
+    fresh.source_stamp = Some(crate::flash::test_stamp(2));
+    assert!(crate::flash::authorize(true, &approved, &fresh).is_err());
+    fresh = approved.clone();
+    fresh.plan.as_mut().unwrap().planner_version += 1;
+    assert!(crate::flash::authorize(true, &approved, &fresh).is_err());
+    fresh = approved.clone();
+    fresh.complete = false;
+    assert!(crate::flash::authorize(true, &approved, &fresh).is_err());
 }

@@ -1,6 +1,6 @@
 # OS Flash Utility
 
-Native Rust kiosk utility for Ubuntu 24.04 (X11/Openbox), with a Win32 build for Windows. Linux implements the four-stage interface and read-only target validation. The Windows build renders the initial screen and does not enumerate or validate disks. Flashing is unimplemented on both platforms.
+Native Rust kiosk utility for Ubuntu 24.04 (X11/Openbox), with a Win32 build for Windows. Linux implements the four-stage interface, validation and an offline flashing worker. The Windows build renders the initial screen and does not enumerate, validate or flash disks. The Linux flashing workflow requires disposable-VM and physical acceptance testing before production use.
 
 ## Build
 
@@ -56,7 +56,6 @@ Copy one complete example to the image directory as `manifest.json`.
 
 - `examples/Windows11IoTEnterpriseLTSC/manifest.json` is schema 2, CREATE_EMPTY.
 - `manifest.restore-backup.json` uses RESTORE_BACKUP and requires the NTFSCLONE file.
-- `manifest.none.json` uses NONE and has no Data partition.
 - `manifest.v1.json` preserves the legacy schema 1 policy, including mandatory backup restoration.
 
 Review exact filenames, sizes, source GPT boundaries and trusted checksums against your actual image. The sample checksums are null. FULL validation requires independently recorded SHA-256 values. The sample storage policy declares `storahci.sys` for standard SATA, has no additional approved PCI IDs, and blocks `8086:A77F`. Controller approval requires independent driver and boot verification.
@@ -69,9 +68,9 @@ Schema 2 uses `planning.allocation_profiles`, `alignment_bytes`, and `data`. The
 | 128GB | 100,000,000,000 | 80 GiB | 80 GiB | No |
 | 256GB_PLUS | 200,000,000,000 | 150 GiB | 100 GiB | Yes |
 
-Disks below the lowest threshold are rejected. Available space must also fit the source Windows filesystem, Recovery, GPT structures and the selected Data minimum. Windows can never shrink below its source filesystem. CREATE_EMPTY reserves at least 8 GiB for NTFS Data, label Data, intended Windows letter D. RESTORE_BACKUP reserves at least the backup filesystem size (94,876,205,056 bytes in the example) and never shrinks it. NONE uses the remaining space for C and places Recovery at its end. No mode is automatically substituted.
+Disks below the lowest threshold are rejected. Available space must also fit the source Windows filesystem, Recovery, GPT structures and the selected Data minimum. Windows can never shrink below its source filesystem. CREATE_EMPTY reserves at least 8 GiB for NTFS Data, label Data, intended Windows letter D. RESTORE_BACKUP reserves at least the backup filesystem size (94,876,205,056 bytes in the example) and never shrinks it. Data is mandatory. NONE is rejected and no mode is automatically substituted.
 
-Schema 1 retains its single preferred/minimum Windows size, allow_smaller setting and mandatory backup restoration. EFI and MSR boundaries and the Windows start are preserved. Recovery size, type and attributes are preserved. The planner reserves both GPT copies and aligns boundaries to 1 MiB for the examples.
+Schema 1 retains its single preferred/minimum Windows size, allow_smaller setting and mandatory backup restoration. EFI and MSR boundaries and the Windows start are preserved. Recovery size, type, unique GUID and attributes are carried into the plan from the verified source GPT. The planner reserves both GPT copies and aligns boundaries to 1 MiB for the examples.
 
 ### Expected CREATE_EMPTY layouts
 
@@ -86,17 +85,17 @@ All examples use the provided source layout, 512-byte sectors, EFI 100 MiB, MSR 
 | 1,000,204,886,016 | 256GB_PLUS | 150 | 838,346,997,760 | 780.77 |
 | 2,000,000,000,000 | 256GB_PLUS | 150 | 1,838,142,193,664 | 1711.90 |
 
-The specified 128 GB sector boundaries yield 41,340,108,800 bytes for D. The separately supplied 41,340,059,648-byte estimate differs by 49,152 bytes. The sector boundaries are preserved in the regression test.
+The source image has EFI, MSR, Windows and Recovery. The target always has EFI, MSR, Windows C, Data D and Recovery, in that order. C and D are adjacent and Recovery occupies the last aligned usable region. This removes Recovery from between C and D for future partition management. Windows Disk Management generally requires unallocated space immediately after a partition to extend it and cannot freely move partitions.
 
 ### Planning and report fields
 
-The pure planner returns one structured plan using the verified target capacity. Validation, the UI and the JSON report share that result. The report's `planning` object contains schema version, profile, Data mode, label and intended drive letter, capacity, sector size, alignment, preferred/minimum/planned C, minimum/planned D, reduction flag, reason and partitions. Each partition includes number, name, sector boundaries, byte size, type GUID, attributes, intended filesystem and descriptive operation. The existing `layout` field is retained.
+The pure planner returns one structured plan using the verified target capacity. Validation, the UI and the JSON report share that result. The report's `planning` object contains planner version, layout policy, schema version, profile, Data mode, label and intended drive letter, capacity, sector size, alignment, preferred/minimum/planned C, minimum/planned D, reduction flag, reason and partitions. Each partition includes number, name, sector boundaries, byte size, type GUID, unique GUID when available, attributes, intended filesystem and descriptive operation. The existing `layout` field is retained.
 
 ## Checks and policy
 
 QUICK is the default. FULL compares the RAW image with its independently recorded checksum and also checks the backup in RESTORE_BACKUP mode. QUICK reports checksum verification as Skipped. FULL fails if trusted checksums are absent or mismatched.
 
-Validation checks root, x86_64, UEFI, required tools, available RAM and temporary space, DATA mount, manifest and source file sizes/readability, GPT integrity and partition bounds/types, NTFSCLONE using no-action when restoring a backup, target identity, physical backing protection, capacity, writable 512-byte logical sectors, mounts, swap, holders, signatures, RAID readiness, controller ancestry and partition planning. Existing signatures generate a data-loss warning. Unverified hardware RAID member health generates a warning. Conditional future tools may generate warnings; all mandatory checks must pass. A report must be saved successfully to enable continuation.
+Validation checks root, x86_64, UEFI, required tools, available RAM and temporary space, DATA mount, manifest and source file sizes/readability, GPT integrity and partition bounds/types, NTFSCLONE using no-action when restoring a backup, target identity, physical backing protection, capacity, writable 512-byte logical sectors, mounts, swap, holders, signatures, RAID readiness, controller ancestry and partition planning. Existing signatures generate a data-loss warning. Unverified hardware RAID member health generates a warning. Conditional tools may generate warnings; all mandatory checks must pass. A report must be saved successfully to enable continuation.
 
 Supported candidates are SATA disks, approved NVMe disks, SATA-presented H/W RAID1 and explicitly approved healthy MD RAID1 logical volumes. MD members and metadata containers are excluded. Unsupported or ambiguous topology, missing serial/WWN or RAID UUID, unknown controller ancestry, and unapproved controller IDs block validation. Hardware RAID member health cannot be verified through a generic logical disk.
 
@@ -109,13 +108,13 @@ Reports are written to `Backups/ValidationReports/<run-id>.json` only after DATA
 3. Select Windows 11 IoT Enterprise. Confirm the boot/DATA disk is absent from the target list. Choose an unused test disk and proceed.
 4. Click Validate. Watch results update without moving the mouse. Scroll through results and the proposed layout. Retry after correcting any reported issue.
 5. Test a mounted target, missing source file, unsupported controller, and FULL mode without checksums. Each should block continuation. Avoid changing or unmounting production storage for testing.
-6. Inspect reports and `journalctl -u os-flash-kiosk.service -b`. Continue to Flash is a placeholder after success and performs no writes.
+6. Inspect reports and `journalctl -u os-flash-kiosk.service -b`. Confirm the preview shows EFI, MSR, Windows C, Data D, Recovery. Continue to Flash shows the validated layout for review and performs no writes.
 
 ## Safety and limitations
 
 Validation performs read-only disk inspection. It never formats, restores, resizes, changes partitions, modifies RAID, changes firmware, unmounts filesystems or disables swap. Reports are the only intended writes. Linux controller/RAID discovery is conservative and may reject configurations whose ancestry cannot be established. Driver metadata is an operator attestation; the application does not inspect or inject Windows drivers. Hardware RAID health requires separate controller tooling. Validate on the actual IPC before deployment.
 
-Step 4 remains unimplemented. Before any future write, require explicit destructive confirmation and fresh source identity, target identity, mount, dependency and RAID checks immediately before writing. A past successful report is never authorization to overwrite a disk.
+Step 4 requires explicit destructive confirmation and repeats validation immediately before writing. A past successful report alone never authorizes an overwrite.
 
 ## Deploying the updated kiosk binary
 
@@ -126,6 +125,103 @@ Step 4 remains unimplemented. Before any future write, require explicit destruct
 
 ## Step 3 safety and limitations
 
-Planning records intended operations only. Step 3 never writes to the target, changes GPT, resizes or formats filesystems, restores backups, modifies RAID or firmware, unmounts devices or disables swap. The only intended writes are validation reports on verified DATA storage. The intended D drive letter requires future Windows-aware provisioning and is not guaranteed by GPT alone.
+Planning records intended operations only. Step 3 never writes to the target, changes GPT, resizes or formats filesystems, restores backups, modifies RAID or firmware, unmounts filesystems or disables swap. The intended D drive letter is assigned by Windows and must be verified after first boot.
 
-Step 4 remains a placeholder. A future implementation needs explicit destructive confirmation, fresh identity and topology checks, and a separately reviewed write/restore/resize workflow. Generic hardware RAID health and Windows boot-driver compatibility still require independent verification on the IPC.
+## Mandatory target layout
+
+| Target partition | Role | Source |
+| --- | --- | --- |
+| 1 | EFI | Source 1 |
+| 2 | MSR | Source 2 |
+| 3 | Windows C | Source 3, expanded if approved |
+| 4 | Data D | New NTFS or validated backup |
+| 5 | Recovery | Source 4, backed up and restored byte-for-byte |
+
+The planner supports 512-byte logical sectors and 1 MiB alignment. The plan records its planner version and layout policy. Obsolete versions, incorrect order, gaps, insufficient Data and invalid bounds fail validation. The source RAW image remains unchanged. Windows drive letters are assigned by Windows and require first-boot verification.
+
+## First-boot Windows Recovery verification
+
+After deployment, open an elevated Command Prompt in Windows and run
+
+```cmd
+reagentc /info
+```
+
+Confirm Windows RE is enabled and the reported location refers to the intended disk and partition 5. Check the Data drive letter in Disk Management. Offline file verification alone cannot establish that WinRE boots.
+
+If registration is incorrect, verify the correct Recovery partition and its `Recovery\WindowsRE\Winre.wim` first. With an administrator-approved maintenance window and a backup, assign a temporary drive letter to that partition using Disk Management or DiskPart. Use the actual letter in place of R below. Microsoft documents the supported registration commands.
+
+```cmd
+reagentc /disable
+reagentc /setreimage /path R:\Recovery\WindowsRE
+reagentc /enable
+reagentc /info
+```
+
+Remove the temporary drive letter after verification. If the image is missing or commands fail, stop and consult the deployment administrator for a matching WinRE image. See https://learn.microsoft.com/windows-hardware/manufacture/desktop/reagentc-command-line-options .
+
+## Step 4 flashing and shutdown
+
+The Linux worker in `src/flash/linux.rs` consumes the existing validated plan. `src/flash.rs` controls sequencing and stops on the first failure. The UI requires a destructive confirmation and reruns validation, comparing target identity, source metadata and manifest, policy and the complete plan. The worker binds an open target descriptor, checks disk identity and topology repeatedly, and rejects protected, mounted, held, read-only or unsupported devices. Software RAID health and controller ancestry are checked through the existing validator; hardware RAID health and Windows storage drivers require independent verification. No RAID configuration is changed. Source metadata comparison is not a cryptographic check. Use FULL with independently trusted checksums where required.
+
+The execution sequence is:
+
+1. Inspect the target and save an existing GPT backup when readable. Clear signatures and write the RAW image. Read back and compare all image bytes.
+2. Relocate the secondary GPT to the target end and verify GPT. Save and verify raw EFI, MSR and source Recovery partitions on DATA.
+3. Preview and verify the planned table, then write it and verify the kernel partition geometry. The final order is EFI, MSR, Windows, Data, Recovery. Windows and Data are adjacent. Recovery is restored to partition 5 and compared with the backup. EFI and MSR are verified.
+4. Run NTFS checks and a resize dry run before expanding Windows. Create and label Data as NTFS or restore the configured NTFSCLONE backup and expand it. Verify filesystems and Windows files.
+5. Inspect EFI boot files and existing firmware entries, synchronize and save the outcome. If no matching firmware entry is found, the UI advises manual firmware selection. The application does not create firmware entries or guarantee bootability.
+6. After successful completion the operator may request graceful poweroff. Keep the USB connected until the machine is completely powered off, then remove it and power on manually. There is no verified live-media early-removal mechanism.
+
+Cancellation is available during preflight only. Once writes may have started, do not interrupt power or disconnect storage. On failure the target may be unbootable. The worker stops, records the failure where possible and does not automatically roll back. A saved GPT alone cannot restore overwritten data. Review logs and revalidate before an explicitly authorized retry. Keep independent backups.
+
+### Reports
+
+On the configured DATA mount, inspect `Backups/FlashReports/<run-id>/` for `journal.jsonl`, `outcome.json`, `approved-validation.json`, `source-manifest.json`, GPT backups where available and raw system-partition backups. Reports are created on the USB DATA filesystem, which must be writable and have sufficient free space. A run interrupted by power loss may lack an outcome. The last durable journal entry helps identify the stage. Example outcome
+
+```json
+{"run_id":"example","validation_id":"example","stage":"Completed","modified":true,"target":"/dev/sda","planner_version":2,"data_mode":"CREATE_EMPTY","duration_ms":123456,"reason":null,"windows_first_boot":"Not tested","winre":"Verification pending","windows_consistency_check":"Verify on first boot"}
+```
+
+Service output is also available through `journalctl -u os-flash-kiosk.service -b`. A completed offline report does not certify Windows boot or WinRE.
+
+### Deployment and acceptance
+
+Build with the existing GitHub Actions workflow or on Ubuntu 24.04. Back up the installed binary and stop the kiosk service before replacing it. Install the Linux release binary at the path used by your kiosk script, for example
+
+```bash
+sudo systemctl stop os-flash-kiosk.service
+sudo install -m 0755 target/release/os-flash-utility /opt/apps/os-flash-utility/os-flash-utility
+sudo systemctl start os-flash-kiosk.service
+sudo systemctl status os-flash-kiosk.service
+```
+
+Keep the existing manifest if it already uses the supported schema and policy. Check `OSFLASH_DATA_DIR`, mount state, package availability and source file sizes. No production image or manifest is modified by this implementation.
+
+Use a disposable VM disk first. Confirm the selected disk and its serial, run validation, inspect the proposed five partitions, explicitly confirm the erase and check the journal, GPT, NTFS and first boot. Repeat for CREATE_EMPTY and RESTORE_BACKUP, different supported capacities, failure paths and approved RAID hardware. Do not use a production disk for acceptance. On a physically approved test IPC, independently verify backups and target identity, run the workflow, request shutdown only after completion, and remove the USB only after complete poweroff. Verify Windows boots from the intended disk with the USB removed. Test shutdown failure and retry in a disposable environment; never run shutdown from ordinary tests.
+
+In an elevated Windows terminal check `reagentc /info`, inspect Disk Management for adjacent C and D and Recovery at the end, confirm Data's assigned letter and contents, and run `chkdsk C: /scan` and `chkdsk D: /scan`. Verify WinRE separately using the procedure above. Windows Disk Management can generally extend a volume into immediately following unallocated space; it cannot freely move partition boundaries in both directions.
+
+### Limitations
+
+Linux runtime, physical flashing, boot, RAID and shutdown acceptance require testing on the actual platform. The Windows build does not flash. The worker supports the validated 512-byte-sector GPT layout and clean, offline NTFS volumes. Hardware RAID member health and Windows driver compatibility remain operator responsibilities. The intended D letter is not guaranteed by the GPT or NTFS label. Shutdown uses systemd poweroff after a completed report and explicit operator action. Keep the USB attached until power is off.
+
+### Shutdown troubleshooting
+
+The kiosk is commonly booted from an installed Ubuntu root on the USB. A USB root cannot be removed while the system is running. The utility always uses the conservative power-off instruction, including on live media. It has no verified live-media removal hook and never fabricates a removal signal.
+
+From SSH, collect diagnostics before another attempt if shutdown appears to hang
+
+```bash
+findmnt -o SOURCE,TARGET,FSTYPE,OPTIONS /
+findmnt /mnt/usb-data
+cat /proc/cmdline
+systemctl status os-flash-kiosk.service
+systemctl list-jobs
+journalctl -b -u os-flash-kiosk.service
+journalctl -b -1 -e
+```
+
+Use the configured DATA path if it differs. Check for a live installer removal prompt on the physical display, busy mounts, remaining child processes and service shutdown timeouts. For a live installation, follow its verified vendor-supported shutdown prompt. Do not unplug a running root filesystem or force poweroff to bypass a hang. The previous-boot journal is available only if persistent journaling is enabled.
+
+For an approved shutdown acceptance test, finish a disposable installation, confirm the completed report, select Shutdown once, observe the physical display and wait for full poweroff before unplugging. If the request fails, inspect the journal and retry through the UI after resolving the cause. Do not request shutdown during a flash.

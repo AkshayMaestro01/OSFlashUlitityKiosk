@@ -179,8 +179,20 @@ pub fn render() -> Vec<u32> {
     render_state(0, &[], None, false, 0, None)
 }
 
+pub struct FlashView {
+    pub confirmed: bool,
+    pub busy: bool,
+    pub completed: bool,
+    pub failed: bool,
+    pub status: String,
+    pub detail: String,
+    pub progress: String,
+    pub stages: Vec<String>,
+}
 pub struct ValidationView {
+    pub flash: Option<FlashView>,
     pub summary: Vec<String>,
+    pub layout_preview: Vec<String>,
     pub rows: Vec<(String, u32)>,
     pub progress: String,
     pub running: bool,
@@ -393,7 +405,72 @@ fn render_state(
             }
         }
         _ => {
-            c.mono("Flash is not implemented yet.", 440, 440, MUTED, 40);
+            if let Some(v) = validation {
+                if let Some(f) = &v.flash {
+                    c.mono(&f.status, 300, 344, BLUE, 65);
+                    let detail = f.detail.chars().collect::<Vec<_>>();
+                    for (i, chunk) in detail.chunks(70).take(2).enumerate() {
+                        let line = chunk.iter().collect::<String>();
+                        c.mono(
+                            &line,
+                            300,
+                            373 + i as i32 * 19,
+                            if f.failed {
+                                0xff6878
+                            } else if !f.busy && !f.completed {
+                                0xffbf55
+                            } else {
+                                MUTED
+                            },
+                            70,
+                        );
+                    }
+                    c.mono(&f.progress, 300, 415, WHITE, 75);
+                    for (i, line) in f.stages.iter().take(5).enumerate() {
+                        c.mono(line, 300, 444 + i as i32 * 27, MUTED, 70);
+                    }
+                    if f.busy && f.status == "PreflightValidation" {
+                        c.rect(590.0, 620.0, 290.0, 42.0, 8.0, BLUE);
+                        c.mono("Cancel preflight", 644, 629, WHITE, 25);
+                    }
+                    if !f.busy && !f.completed && !f.failed {
+                        c.outline(
+                            300.0,
+                            585.0,
+                            24.0,
+                            24.0,
+                            4.0,
+                            2.0,
+                            BLUE,
+                            if f.confirmed { BLUE } else { CARD },
+                        );
+                        c.mono(
+                            "I understand all target data will be erased",
+                            337,
+                            584,
+                            WHITE,
+                            58,
+                        );
+                        c.rect(
+                            590.0,
+                            620.0,
+                            290.0,
+                            42.0,
+                            8.0,
+                            if f.confirmed { BLUE } else { 0x29435e },
+                        );
+                        c.mono("Start Flashing", 644, 629, WHITE, 25);
+                    } else if f.completed && !f.busy {
+                        c.rect(590.0, 620.0, 290.0, 42.0, 8.0, BLUE);
+                        c.mono("Shutdown", 667, 629, WHITE, 20);
+                    }
+                } else {
+                    c.mono("Final partition layout", 350, 347, BLUE, 40);
+                    for (i, line) in v.layout_preview.iter().take(5).enumerate() {
+                        c.mono(line, 350, 385 + i as i32 * 35, WHITE, 55);
+                    }
+                }
+            }
         }
     }
     if step > 0 {

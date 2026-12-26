@@ -68,7 +68,7 @@
       "filesystem": "NTFS",
       "label": "Data"
     },
-    "partition_policy": "PRESERVE_WINDOWS_GPT"
+    "partition_policy": "EFI_MSR_WINDOWS_DATA_RECOVERY"
   },
   "storage": {
     "supported": [

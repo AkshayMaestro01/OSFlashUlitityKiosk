@@ -66,6 +66,7 @@ pub struct Report {
     pub boot: String,
     pub checks: Vec<Check>,
     pub plan: Option<PartitionPlan>,
+    pub source_stamp: Option<crate::flash::SourceStamp>,
     pub data_mode: Option<DataMode>,
     pub commands: Vec<String>,
     pub complete: bool,
@@ -98,7 +99,7 @@ impl Report {
         let Some(plan) = self.plan.as_ref() else {
             return false;
         };
-        let expected = if mode == DataMode::None { 4 } else { 5 };
+        let expected = 5;
         let mut ids = std::collections::BTreeSet::new();
         if !self.complete
             || plan.data_mode != mode
@@ -152,7 +153,7 @@ impl Report {
                 }
                 Status::Skipped => {
                     (c.id == "sha256" && self.mode == Mode::Quick)
-                        || (mode != DataMode::RestoreBackup
+                        || (mode == DataMode::CreateEmpty
                             && matches!(c.id.as_str(), "backup-file" | "ntfsclone" | "sha-data")
                             && c.reason == "Not required by selected Data provisioning mode")
                 }
@@ -171,14 +172,14 @@ impl Report {
             r#"{{"id":{},"title":{},"category":{},"mandatory":{},"status":{},"description":{},"expected":{},"actual":{},"reason":{},"duration_ms":{}}}"#,
             q(&c.id),q(&c.title),q(&c.category),c.mandatory,q(c.status.name()),q(&c.description),q(&c.expected),q(&c.actual),q(&c.reason),c.millis)).collect::<Vec<_>>().join(",");
         let layout = self.plan.as_ref().map(|plan| plan.partitions.iter().map(|p| format!(
-            r#"{{"number":{},"name":{},"start":{},"end":{},"size_bytes":{},"type_guid":{},"attributes":{},"filesystem":{},"operation":{}}}"#,
-            p.number,q(&p.name),p.start,p.end,p.size_bytes,q(&p.type_guid),
+            r#"{{"number":{},"name":{},"start":{},"end":{},"size_bytes":{},"type_guid":{},"unique_guid":{},"attributes":{},"filesystem":{},"operation":{}}}"#,
+            p.number,q(&p.name),p.start,p.end,p.size_bytes,q(&p.type_guid),p.unique_guid.as_deref().map_or("null".into(),q),
             p.attributes.map_or("null".into(), |a| q(&format!("{a:016X}"))),q(&p.filesystem),q(&p.operation)
         )).collect::<Vec<_>>().join(",")).unwrap_or_default();
         let planning = self.plan.as_ref().map_or("null".into(), |p| format!(
-            r#"{{"schema_version":{},"selected_profile":{},"data_mode":{},"data_label":{},"intended_data_drive_letter":{},"target_capacity_bytes":{},"logical_sector_size":{},"alignment_bytes":{},"preferred_windows_bytes":{},"minimum_windows_bytes":{},"planned_windows_bytes":{},"planned_data_bytes":{},"minimum_data_bytes":{},"preferred_reduced":{},"reason":{},"partitions":[{}]}}"#,
-            p.schema_version,q(&p.selected_profile),q(p.data_mode.name()),p.data_label.as_deref().map_or("null".into(),q),
-            if p.data_mode == DataMode::None {"null".into()} else {q("D")},p.target_capacity_bytes,p.logical_sector_size,
+            r#"{{"planner_version":{},"layout_policy":{},"schema_version":{},"selected_profile":{},"data_mode":{},"data_label":{},"intended_data_drive_letter":{},"target_capacity_bytes":{},"logical_sector_size":{},"alignment_bytes":{},"preferred_windows_bytes":{},"minimum_windows_bytes":{},"planned_windows_bytes":{},"planned_data_bytes":{},"minimum_data_bytes":{},"preferred_reduced":{},"reason":{},"partitions":[{}]}}"#,
+            p.planner_version,q(&p.layout_policy),p.schema_version,q(&p.selected_profile),q(p.data_mode.name()),p.data_label.as_deref().map_or("null".into(),q),
+            q("D"),p.target_capacity_bytes,p.logical_sector_size,
             p.alignment_bytes,p.preferred_windows_bytes,p.minimum_windows_bytes,p.planned_windows_bytes,
             p.planned_data_bytes,p.minimum_data_bytes,p.preferred_reduced,q(&p.reason),layout));
         let commands = self
@@ -276,16 +277,24 @@ pub fn view(
             plan.data_mode.name()
         );
         summary[2] = format!(
-            "C: {:.2} GiB | D: {}",
+            "C: {:.2} GiB | D: {:.2} GiB",
             plan.planned_windows_bytes as f64 / 1073741824.0,
-            if plan.data_mode == DataMode::None {
-                "None".into()
-            } else {
-                format!("{:.2} GiB", plan.planned_data_bytes as f64 / 1073741824.0)
-            }
+            plan.planned_data_bytes as f64 / 1073741824.0
         );
     }
     let mut rows = Vec::new();
+    if let Some(plan) = report.and_then(|r| r.plan.as_ref()).filter(|p| p.valid()) {
+        rows.push(("EFI | MSR | Windows C | Data D | Recovery".into(), 0x45d69a));
+        for p in &plan.partitions {
+            rows.push((
+                format!("{}: {:.2} GiB", p.name, p.size_bytes as f64 / 1073741824.0),
+                0xa9bfd9,
+            ));
+        }
+        if plan.preferred_reduced {
+            rows.push((plan.reason.clone(), 0xffbf55));
+        }
+    }
     for c in checks {
         let color = match c.status {
             Status::Passed => 0x45d69a,
@@ -307,36 +316,6 @@ pub fn view(
             format!("Controller: {} | RAID: {}", r.controller, r.raid),
             0xa9bfd9,
         ));
-        if let Some(plan) = &r.plan {
-            rows.push((
-                format!(
-                    "Preferred C: {:.2} GiB",
-                    plan.preferred_windows_bytes as f64 / 1073741824.0
-                ),
-                0xa9bfd9,
-            ));
-            for p in &plan.partitions {
-                if p.number == 1 || p.number == 2 || p.number == 4 {
-                    rows.push((
-                        format!("{}: {:.0} MiB", p.name, p.size_bytes as f64 / 1048576.0),
-                        0xa9bfd9,
-                    ));
-                }
-            }
-            if plan.data_mode == DataMode::None {
-                rows.push(("No separate Data partition".into(), 0xa9bfd9));
-            }
-            if plan.preferred_reduced {
-                rows.push((plan.reason.clone(), 0xffbf55));
-            }
-            rows.push((
-                format!(
-                    "Partition plan: {}",
-                    if r.passed() { "PASSED" } else { "REVIEW" }
-                ),
-                0xa9bfd9,
-            ));
-        }
     }
     let progress = if running {
         format!(
@@ -355,8 +334,27 @@ pub fn view(
     } else {
         "Ready to validate".into()
     };
+    let layout_preview = report
+        .filter(|r| r.passed())
+        .and_then(|r| r.plan.as_ref())
+        .map(|p| {
+            p.partitions
+                .iter()
+                .map(|part| {
+                    format!(
+                        "{}  {}  |  {:.2} GiB",
+                        part.number,
+                        part.name,
+                        part.size_bytes as f64 / 1073741824.0
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     crate::ui::ValidationView {
+        flash: None,
         summary,
+        layout_preview,
         rows: rows.into_iter().skip(scroll).take(4).collect(),
         progress,
         running,
@@ -532,7 +530,7 @@ fn output_contains(s: &str, forbidden: &[&str]) -> bool {
     forbidden.iter().any(|word| s.contains(word))
 }
 
-fn gpt(r: &dyn Runner, path: &Path, image: &Image) -> Result<Vec<u64>, String> {
+fn gpt(r: &dyn Runner, path: &Path, image: &Image) -> Result<Vec<(u64, String, String)>, String> {
     let path = path.to_str().ok_or("non-UTF8 image path")?;
     let verify = checked(r, "sgdisk", &["--verify", path], 60)?;
     if !verify.contains("No problems found")
@@ -589,7 +587,26 @@ fn gpt(r: &dyn Runner, path: &Path, image: &Image) -> Result<Vec<u64>, String> {
                 info.trim()
             ));
         }
-        attributes.push(flags);
+        let unique = info
+            .lines()
+            .find_map(|l| l.strip_prefix("Partition unique GUID:"))
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| crate::partition_plan::valid_guid(s))
+            .ok_or("missing or invalid partition unique GUID")?;
+        if p.unique_guid.as_ref().is_some_and(|g| g != &unique) {
+            return Err("partition unique GUID mismatch".into());
+        }
+        let name = info
+            .lines()
+            .find_map(|l| l.strip_prefix("Partition name:"))
+            .map(str::trim)
+            .and_then(|s| {
+                s.strip_prefix(char::from(39))
+                    .and_then(|s| s.strip_suffix(char::from(39)))
+            })
+            .ok_or("missing GPT partition name")?
+            .to_owned();
+        attributes.push((flags, unique, name));
     }
     Ok(attributes)
 }
@@ -645,7 +662,11 @@ fn read_sys(path: impl AsRef<Path>) -> Result<String, String> {
 }
 
 // Inspect only PCI ancestors of the selected device and its physical backing devices.
-fn controller(nodes: &disk::Topology, target: &Disk, image: &Image) -> Result<String, String> {
+pub(crate) fn controller(
+    nodes: &disk::Topology,
+    target: &Disk,
+    image: &Image,
+) -> Result<String, String> {
     let ancestors = disk::ancestors(nodes, &target.path)?;
     let mut controllers = Vec::new();
     for path in ancestors {
@@ -765,7 +786,7 @@ fn controller_policy(id: &str, class: &str, target: &Disk, image: &Image) -> Res
     Ok(())
 }
 
-fn raid(r: &dyn Runner, d: &Disk) -> Result<String, String> {
+pub(crate) fn raid(r: &dyn Runner, d: &Disk) -> Result<String, String> {
     if d.kind != "raid1" {
         return Ok("No assembled MD array selected".into());
     }
@@ -942,6 +963,7 @@ pub fn run(
             boot: String::new(),
             checks: Vec::new(),
             plan: None,
+            source_stamp: None,
             data_mode: None,
             commands: Vec::new(),
             complete: false,
@@ -1110,6 +1132,7 @@ pub fn run(
     let mut safe_report_root = None;
     if let Ok(mut image) = image {
         s.report.data_mode = Some(image.policy.data_mode);
+        s.report.source_stamp = crate::flash::SourceStamp::capture(&image).ok();
         s.report.os = image.os.clone();
         s.report.source = format!(
             "{} | {} {} | required drivers: {}",
@@ -1204,8 +1227,10 @@ pub fn run(
             },
         );
         if let Some(flags) = source_attributes {
-            for (p, flag) in image.partitions.iter_mut().zip(flags) {
+            for (p, (flag, unique, name)) in image.partitions.iter_mut().zip(flags) {
                 p.attributes = Some(flag);
+                p.unique_guid = Some(unique);
+                p.gpt_name = Some(name);
             }
         }
         if let Some(backup) = &backup {
