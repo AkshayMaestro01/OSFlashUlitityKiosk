@@ -583,6 +583,7 @@ mod platform {
                                 }
                                 Err(e) => {
                                     identities.clear();
+                                    eprintln!("Disk discovery: {e}");
                                     discovery_error = e;
                                 }
                             }

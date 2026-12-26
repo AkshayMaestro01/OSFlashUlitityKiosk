@@ -323,7 +323,22 @@ fn render_state(
             }
             if let Some(v) = validation {
                 if v.progress != "Ready to validate" {
-                    c.mono(&v.progress, 350, 610, 0xffbf55, 55);
+                    for (i, chunk) in v
+                        .progress
+                        .chars()
+                        .collect::<Vec<_>>()
+                        .chunks(55)
+                        .take(3)
+                        .enumerate()
+                    {
+                        c.mono(
+                            &chunk.iter().collect::<String>(),
+                            350,
+                            576 + i as i32 * 23,
+                            0xffbf55,
+                            55,
+                        );
+                    }
                 }
             }
         }

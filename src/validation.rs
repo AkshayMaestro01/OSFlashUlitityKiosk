@@ -753,17 +753,83 @@ pub fn discover() -> Result<Vec<Disk>, String> {
     let r = crate::command_runner::SystemRunner {
         cancelled: Arc::new(AtomicBool::new(false)),
     };
-    let root = image_catalog::data_dir();
-    let image = image_catalog::load(&root)?;
-    let raw = image_catalog::checked_file(&image, &image.raw, image.raw_bytes)?;
-    let backup = image_catalog::checked_file(&image, &image.backup, image.backup_bytes)?;
+    let configured = image_catalog::data_dir();
+    let root = configured.canonicalize().map_err(|e| {
+        format!(
+            "DATA path {} unavailable: {e}. Check OSFLASH_DATA_DIR and mount DATA.",
+            configured.display()
+        )
+    })?;
+    let root_str = root.to_str().ok_or("DATA path is not UTF-8")?;
+    let mount = checked(
+        &r,
+        "findmnt",
+        &[
+            "--json",
+            "--mountpoint",
+            root_str,
+            "--output",
+            "TARGET,MAJ:MIN",
+        ],
+        30,
+    )
+    .map_err(|e| format!("DATA is not mounted at {root_str}; check OSFLASH_DATA_DIR ({e})"))?;
+    let mount = json::parse(&mount)?;
+    if !mount.get("filesystems").array().is_some_and(|a| {
+        a.iter()
+            .any(|v| v.get("target").str() == Some(root_str) && v.get("maj:min").str().is_some())
+    }) {
+        return Err(format!("Cannot verify DATA mount at {root_str}"));
+    }
     let nodes = disk::topology(&r)?;
-    let protected = disk::protected(&r, &nodes, &[Path::new("/"), &image.root, &raw, &backup])?;
-    let mut result = Vec::new();
-    for d in disk::eligible(&nodes, &protected) {
-        if let Ok(d) = disk::identity(&r, d) {
-            result.push(d);
+    // Protect DATA and any nested mounts before offering disks. Image files
+    // need not be present yet; their integrity is checked in Step 3.
+    let mounts = json::parse(&checked(
+        &r,
+        "findmnt",
+        &["--json", "--output", "TARGET"],
+        30,
+    )?)?;
+    fn nested(v: &json::Value, root: &Path, paths: &mut Vec<std::path::PathBuf>) {
+        if let Some(s) = v.get("target").str() {
+            let p = Path::new(s);
+            if p != root && p.starts_with(root) {
+                paths.push(p.to_owned());
+            }
         }
+        if let Some(children) = v.get("children").array() {
+            for child in children {
+                nested(child, root, paths);
+            }
+        }
+    }
+    let mut paths = vec![Path::new("/").to_owned(), root.clone()];
+    for v in mounts
+        .get("filesystems")
+        .array()
+        .ok_or("missing findmnt filesystems")?
+    {
+        nested(v, &root, &mut paths);
+    }
+    let refs = paths.iter().map(|p| p.as_path()).collect::<Vec<_>>();
+    let protected = disk::protected(&r, &nodes, &refs)?;
+    let mut result = Vec::new();
+    let mut rejected = Vec::new();
+    for d in disk::eligible(&nodes, &protected) {
+        match disk::identity(&r, d.clone()) {
+            Ok(d) => result.push(d),
+            Err(e) => rejected.push(format!("{}: {e}", d.path)),
+        }
+    }
+    if result.is_empty() {
+        return Err(if rejected.is_empty() {
+            format!(
+                "No eligible disks. Boot/DATA disks are protected. Protected: {}",
+                protected.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        } else {
+            rejected.join("; ")
+        });
     }
     Ok(result)
 }
