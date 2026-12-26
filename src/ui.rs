@@ -176,7 +176,17 @@ impl Canvas {
 }
 
 pub fn render() -> Vec<u32> {
-    render_state(0, &[], None, false, 0)
+    render_state(0, &[], None, false, 0, None)
+}
+
+pub struct ValidationView {
+    pub summary: Vec<String>,
+    pub rows: Vec<(String, u32)>,
+    pub progress: String,
+    pub running: bool,
+    pub passed: bool,
+    pub finished: bool,
+    pub full: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -186,8 +196,9 @@ pub fn render_home(
     selected: Option<usize>,
     expanded: bool,
     offset: usize,
+    validation: Option<&ValidationView>,
 ) -> Vec<u32> {
-    render_state(step, disks, selected, expanded, offset)
+    render_state(step, disks, selected, expanded, offset, validation)
 }
 
 fn render_state(
@@ -196,6 +207,7 @@ fn render_state(
     selected: Option<usize>,
     expanded: bool,
     offset: usize,
+    validation: Option<&ValidationView>,
 ) -> Vec<u32> {
     let mut c = Canvas {
         pixels: base_pixels().to_vec(),
@@ -309,40 +321,64 @@ fn render_state(
                     c.mono(&disks[offset + i].1, 364, y + 7, WHITE, 40);
                 }
             }
+            if let Some(v) = validation {
+                if v.progress != "Ready to validate" {
+                    c.mono(&v.progress, 350, 610, 0xffbf55, 55);
+                }
+            }
+        }
+        2 => {
+            if let Some(v) = validation {
+                for (i, line) in v.summary.iter().take(3).enumerate() {
+                    c.mono(line, 250, 346 + i as i32 * 24, MUTED, 65);
+                }
+                c.mono(&v.progress, 250, 423, BLUE, 65);
+                c.outline(245.0, 450.0, 710.0, 144.0, 8.0, 1.5, 0x396a98, 0x081b33);
+                for (i, (line, color)) in v.rows.iter().take(4).enumerate() {
+                    c.mono(line, 257, 456 + i as i32 * 33, *color, 63);
+                }
+                let button = if v.running {
+                    "Validating..."
+                } else if v.finished {
+                    "Retry Validation"
+                } else {
+                    "Validate"
+                };
+                c.rect(
+                    300.0,
+                    606.0,
+                    260.0,
+                    40.0,
+                    8.0,
+                    if v.running { 0x29435e } else { 0x008ef0 },
+                );
+                c.mono(button, 340, 615, WHITE, 19);
+                c.rect(
+                    590.0,
+                    606.0,
+                    290.0,
+                    40.0,
+                    8.0,
+                    if v.passed { 0x008ef0 } else { 0x29435e },
+                );
+                c.mono(
+                    "Continue to Flash",
+                    636,
+                    615,
+                    if v.passed { WHITE } else { MUTED },
+                    20,
+                );
+                c.mono(
+                    if v.full { "Mode: FULL" } else { "Mode: QUICK" },
+                    770,
+                    660,
+                    BLUE,
+                    15,
+                );
+            }
         }
         _ => {
-            c.text(
-                include_bytes!("../assets/imagelabel.alpha"),
-                350,
-                365,
-                MUTED,
-                false,
-            );
-            c.text(
-                include_bytes!("../assets/iot.alpha"),
-                350,
-                394,
-                WHITE,
-                false,
-            );
-            c.text(
-                include_bytes!("../assets/diskselectedlabel.alpha"),
-                350,
-                437,
-                MUTED,
-                false,
-            );
-            if let Some((_, name)) = selected.and_then(|i| disks.get(i)) {
-                c.mono(name, 350, 467, WHITE, 40);
-            }
-            c.rect(506.0, 538.0, 188.0, 49.0, 9.0, 0x008ef0);
-            c.text(
-                include_bytes!("../assets/validatebutton.alpha"),
-                600,
-                551,
-                WHITE,
-                true,
-            );
+            c.mono("Flash is not implemented yet.", 440, 440, MUTED, 40);
         }
     }
     if step > 0 {

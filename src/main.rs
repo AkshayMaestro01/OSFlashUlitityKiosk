@@ -5,6 +5,24 @@ mod ui;
 
 #[cfg(target_os = "linux")]
 mod chooser;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod command_runner;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod disk;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod image_catalog;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod json;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod partition_plan;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod validation;
 
 #[cfg(target_os = "windows")]
 mod platform {
@@ -300,6 +318,7 @@ mod platform {
         fn XMapWindow(d: *mut Display, w: Window) -> c_int;
         fn XCreateGC(d: *mut Display, w: Window, mask: c_ulong, values: *mut c_void)
             -> *mut c_void;
+        fn XPending(d: *mut Display) -> c_int;
         fn XNextEvent(d: *mut Display, event: *mut Event) -> c_int;
         fn XGetGeometry(
             d: *mut Display,
@@ -388,21 +407,85 @@ mod platform {
                 1,
             );
             let gc = XCreateGC(d, w, 0, null_mut());
+            use super::validation::{self, Manager, Mode, Update};
             let mut design = super::ui::render();
             let mut step = 0usize;
-            let mut disks = Vec::new();
+            let mut disks: Vec<(String, String)> = Vec::new();
+            let mut identities: Vec<super::disk::Disk> = Vec::new();
             let mut target: Option<usize> = None;
             let mut expanded = false;
             let mut offset: usize = 0;
+            let mut manager = Manager::new();
+            let mut checks: Vec<validation::Check> = Vec::new();
+            let mut report: Option<validation::Report> = None;
+            let mut mode = Mode::Quick;
+            let mut scroll = 0usize;
+            let mut discovery_error = String::new();
             let mut previous_frame: Option<(u32, u32, Vec<u32>)> = None;
             let mut animate = false;
+            macro_rules! redraw {
+                ($animated:expr) => {{
+                    let mut view = validation::view(
+                        target.and_then(|i| identities.get(i)),
+                        &checks,
+                        report.as_ref(),
+                        manager.running(),
+                        mode,
+                        scroll,
+                    );
+                    if step == 1 && !discovery_error.is_empty() {
+                        view.progress = discovery_error.clone();
+                    }
+                    design =
+                        super::ui::render_home(step, &disks, target, expanded, offset, Some(&view));
+                    animate = $animated;
+                    XClearArea(d, w, 0, 0, 0, 0, 1);
+                }};
+            }
             XMapWindow(d, w);
             loop {
+                let mut changed = false;
+                for update in manager.poll() {
+                    match update {
+                        Update::Check(c) => {
+                            if let Some(old) = checks.iter_mut().find(|x| x.id == c.id) {
+                                *old = c;
+                            } else {
+                                checks.push(c);
+                            }
+                        }
+                        Update::Finished(r) => {
+                            report = Some(*r);
+                        }
+                        Update::Aborted => {
+                            checks.push(validation::Check {
+                                id: "worker".into(),
+                                title: "Validation worker".into(),
+                                category: "Runtime".into(),
+                                mandatory: true,
+                                status: validation::Status::Failed,
+                                description: "Worker failed".into(),
+                                expected: "completion".into(),
+                                actual: String::new(),
+                                reason: "Worker terminated unexpectedly".into(),
+                                millis: 0,
+                            });
+                        }
+                    }
+                    changed = true;
+                }
+                if changed && step == 2 {
+                    redraw!(false);
+                }
+                if XPending(d) == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    continue;
+                }
                 let mut event = Event { data: [0; 24] };
                 XNextEvent(d, &mut event);
                 match event.kind {
-                    6 => {
-                        let motion = &*std::ptr::addr_of!(event).cast::<ButtonEvent>();
+                    6 | 4 => {
+                        let input = &*std::ptr::addr_of!(event).cast::<ButtonEvent>();
                         let (
                             mut root,
                             mut x,
@@ -424,124 +507,146 @@ mod platform {
                             &mut depth_out,
                         );
                         let scale = (width as f64 / 1200.0).min(height as f64 / 760.0);
-                        if scale > 0.0 {
-                            let px =
-                                (motion.x as f64 - (width as f64 - 1200.0 * scale) / 2.0) / scale;
-                            let py =
-                                (motion.y as f64 - (height as f64 - 760.0 * scale) / 2.0) / scale;
-                            let active = (step == 0
-                                && (350.0..850.0).contains(&px)
-                                && (400.0..550.0).contains(&py))
-                                || (step > 0
-                                    && (219.0..267.0).contains(&px)
-                                    && (655.0..697.0).contains(&py))
-                                || (step == 1
-                                    && (350.0..850.0).contains(&px)
-                                    && (458.0..506.0).contains(&py))
-                                || (step == 1
-                                    && target.is_some()
-                                    && (494.0..706.0).contains(&px)
-                                    && (538.0..587.0).contains(&py))
-                                || (step == 2
-                                    && (506.0..694.0).contains(&px)
-                                    && (538.0..587.0).contains(&py))
-                                || (step == 1
-                                    && expanded
-                                    && (350.0..850.0).contains(&px)
-                                    && py >= 510.0
-                                    && py
-                                        < 510.0
-                                            + disks.len().saturating_sub(offset).min(6) as f64
-                                                * 38.0);
+                        if scale <= 0.0 {
+                            continue;
+                        }
+                        let px = (input.x as f64 - (width as f64 - 1200.0 * scale) / 2.0) / scale;
+                        let py = (input.y as f64 - (height as f64 - 760.0 * scale) / 2.0) / scale;
+                        let back = step > 0
+                            && (219.0..267.0).contains(&px)
+                            && (655.0..697.0).contains(&py);
+                        let card = step == 0
+                            && (350.0..850.0).contains(&px)
+                            && (400.0..550.0).contains(&py);
+                        let dropdown = step == 1
+                            && (350.0..850.0).contains(&px)
+                            && (458.0..506.0).contains(&py);
+                        let select = step == 1
+                            && target.is_some()
+                            && !expanded
+                            && (494.0..706.0).contains(&px)
+                            && (538.0..587.0).contains(&py);
+                        let validate = step == 2
+                            && !manager.running()
+                            && (300.0..560.0).contains(&px)
+                            && (606.0..646.0).contains(&py);
+                        let next = step == 2
+                            && report.as_ref().is_some_and(|r| r.passed())
+                            && (590.0..880.0).contains(&px)
+                            && (606.0..646.0).contains(&py);
+                        let mode_button = step == 2
+                            && !manager.running()
+                            && (770.0..935.0).contains(&px)
+                            && (655.0..697.0).contains(&py);
+                        let count = disks.len().saturating_sub(offset).min(6);
+                        let option = step == 1
+                            && expanded
+                            && (350.0..850.0).contains(&px)
+                            && py >= 510.0
+                            && py < 510.0 + count as f64 * 38.0;
+                        if event.kind == 6 {
+                            let active = back
+                                || card
+                                || dropdown
+                                || select
+                                || validate
+                                || next
+                                || mode_button
+                                || option;
                             if active != pointing {
                                 pointing = active;
                                 XDefineCursor(d, w, if active { hand } else { arrow });
                             }
+                            continue;
                         }
-                    }
-                    4 => {
-                        let button = &*std::ptr::addr_of!(event).cast::<ButtonEvent>();
-                        let (
-                            mut root,
-                            mut x,
-                            mut y,
-                            mut width,
-                            mut height,
-                            mut border,
-                            mut depth_out,
-                        ) = (0, 0, 0, 0, 0, 0, 0);
-                        XGetGeometry(
-                            d,
-                            w,
-                            &mut root,
-                            &mut x,
-                            &mut y,
-                            &mut width,
-                            &mut height,
-                            &mut border,
-                            &mut depth_out,
-                        );
-                        let scale = (width as f64 / 1200.0).min(height as f64 / 760.0);
-                        if scale > 0.0 {
-                            let before = (step, target, expanded, offset);
-                            let px =
-                                (button.x as f64 - (width as f64 - 1200.0 * scale) / 2.0) / scale;
-                            let py =
-                                (button.y as f64 - (height as f64 - 760.0 * scale) / 2.0) / scale;
-                            if step > 0
-                                && button.button == 1
-                                && (219.0..267.0).contains(&px)
-                                && (655.0..697.0).contains(&py)
-                            {
-                                step -= 1;
-                                expanded = false;
-                            } else if step == 0
-                                && button.button == 1
-                                && (350.0..850.0).contains(&px)
-                                && (400.0..550.0).contains(&py)
-                            {
-                                disks = super::chooser::devices();
-                                step = 1;
-                            } else if step == 1
-                                && button.button == 1
-                                && (350.0..850.0).contains(&px)
-                                && (458.0..506.0).contains(&py)
-                            {
-                                expanded = !expanded;
-                            } else if step == 1
-                                && expanded
-                                && (button.button == 4 || button.button == 5)
-                            {
-                                if button.button == 4 {
-                                    offset = offset.saturating_sub(1);
-                                } else {
-                                    offset = (offset + 1).min(disks.len().saturating_sub(6));
-                                }
-                            } else if step == 1 && expanded && button.button == 1 {
-                                let count = disks.len().saturating_sub(offset).min(6);
-                                if (350.0..850.0).contains(&px)
-                                    && py >= 510.0
-                                    && py < 510.0 + count as f64 * 38.0
-                                {
-                                    target = Some(offset + ((py - 510.0) / 38.0) as usize);
-                                }
-                                expanded = false;
-                            } else if step == 1
-                                && button.button == 1
-                                && !expanded
-                                && target.is_some()
-                                && (494.0..706.0).contains(&px)
-                                && (538.0..587.0).contains(&py)
-                            {
-                                step = 2;
+                        let before = (step, target, expanded, offset, scroll, mode == Mode::Full);
+                        if input.button == 1 && back {
+                            if step >= 2 {
+                                manager.invalidate();
+                                checks.clear();
+                                report = None;
+                                scroll = 0;
                             }
-                            // Validate is intentionally inactive for now.
-                            if before != (step, target, expanded, offset) {
-                                design =
-                                    super::ui::render_home(step, &disks, target, expanded, offset);
-                                animate = true;
-                                XClearArea(d, w, 0, 0, 0, 0, 1);
+                            step -= 1;
+                            expanded = false;
+                        } else if input.button == 1 && card {
+                            manager.invalidate();
+                            checks.clear();
+                            report = None;
+                            target = None;
+                            scroll = 0;
+                            offset = 0;
+                            match validation::discover() {
+                                Ok(ds) => {
+                                    identities = ds;
+                                    discovery_error.clear();
+                                }
+                                Err(e) => {
+                                    identities.clear();
+                                    discovery_error = e;
+                                }
                             }
+                            disks = identities
+                                .iter()
+                                .map(|d| (d.path.clone(), super::chooser::label(d)))
+                                .collect();
+                            step = 1;
+                        } else if input.button == 1 && dropdown {
+                            expanded = !expanded;
+                        } else if step == 1 && expanded && (input.button == 4 || input.button == 5)
+                        {
+                            if input.button == 4 {
+                                offset = offset.saturating_sub(1);
+                            } else {
+                                offset = (offset + 1).min(disks.len().saturating_sub(6));
+                            }
+                        } else if input.button == 1 && step == 1 && expanded {
+                            if option {
+                                target = Some(offset + ((py - 510.0) / 38.0) as usize);
+                                manager.invalidate();
+                                checks.clear();
+                                report = None;
+                            }
+                            expanded = false;
+                        } else if input.button == 1 && select {
+                            step = 2;
+                        } else if input.button == 1 && validate {
+                            if let Some(disk) = target.and_then(|i| identities.get(i)).cloned() {
+                                if manager.start(validation::Request {
+                                    image_root: super::image_catalog::data_dir(),
+                                    target: disk,
+                                    mode,
+                                }) {
+                                    checks.clear();
+                                    report = None;
+                                    scroll = 0;
+                                }
+                            }
+                        } else if input.button == 1 && next {
+                            step = 3;
+                        } else if input.button == 1 && mode_button {
+                            mode = if mode == Mode::Quick {
+                                Mode::Full
+                            } else {
+                                Mode::Quick
+                            };
+                            manager.invalidate();
+                            checks.clear();
+                            report = None;
+                            scroll = 0;
+                        } else if step == 2 && (input.button == 4 || input.button == 5) {
+                            if input.button == 4 {
+                                scroll = scroll.saturating_sub(1);
+                            } else {
+                                scroll = scroll
+                                    .saturating_add(1)
+                                    .min(checks.len().saturating_mul(3).saturating_add(10));
+                            }
+                        }
+                        if before != (step, target, expanded, offset, scroll, mode == Mode::Full)
+                            || (input.button == 1 && validate)
+                        {
+                            redraw!(true);
                         }
                     }
                     12 | 22 => {

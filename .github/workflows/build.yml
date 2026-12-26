@@ -33,6 +33,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Lint
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
       - name: Build release
         run: cargo build --locked --release
       - uses: actions/upload-artifact@v4
