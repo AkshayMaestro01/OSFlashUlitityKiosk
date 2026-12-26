@@ -198,42 +198,8 @@ fn render_state(
     offset: usize,
 ) -> Vec<u32> {
     let mut c = Canvas {
-        pixels: vec![0; PIXEL_W * PIXEL_H],
+        pixels: base_pixels().to_vec(),
     };
-    for y in 0..PIXEL_H {
-        for x in 0..PIXEL_W {
-            let distance = ((x as f32 / SCALE as f32 - 600.0) / 650.0)
-                .hypot((y as f32 / SCALE as f32 - 340.0) / 420.0);
-            c.pixels[y * PIXEL_W + x] = blend(0x06162c, 0x07519b, (1.0 - distance).max(0.0) * 0.75);
-        }
-    }
-    c.rect(0.0, 0.0, 1200.0, 56.0, 0.0, 0x0a1d36);
-    c.rect(0.0, 55.0, 1200.0, 1.0, 0.0, 0x28547b);
-    c.disk(37.0, 29.0, 0.72, BLUE);
-    c.text(
-        include_bytes!("../assets/header.alpha"),
-        67,
-        17,
-        WHITE,
-        false,
-    );
-    c.rect(181.0, 85.0, 838.0, 646.0, 24.0, 0x07162a);
-    c.outline(181.0, 77.0, 838.0, 646.0, 24.0, 1.5, 0x285c8c, CARD);
-    c.disk(600.0, 123.0, 1.15, BLUE);
-    c.text(
-        include_bytes!("../assets/title.alpha"),
-        600,
-        154,
-        WHITE,
-        true,
-    );
-    c.text(
-        include_bytes!("../assets/subtitle.alpha"),
-        600,
-        207,
-        MUTED,
-        true,
-    );
     let positions = [315.0, 505.0, 695.0, 885.0];
     let numbers: [&[u8]; 4] = [
         include_bytes!("../assets/one.alpha"),
@@ -388,8 +354,54 @@ fn render_state(
     c.pixels
 }
 
+// The header, background and frame are identical across all UI states.
+fn base_pixels() -> &'static [u32] {
+    static BASE: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        let mut c = Canvas {
+            pixels: vec![0; PIXEL_W * PIXEL_H],
+        };
+        for y in 0..PIXEL_H {
+            for x in 0..PIXEL_W {
+                let distance = ((x as f32 / SCALE as f32 - 600.0) / 650.0)
+                    .hypot((y as f32 / SCALE as f32 - 340.0) / 420.0);
+                c.pixels[y * PIXEL_W + x] =
+                    blend(0x06162c, 0x07519b, (1.0 - distance).max(0.0) * 0.75);
+            }
+        }
+        c.rect(0.0, 0.0, 1200.0, 56.0, 0.0, 0x0a1d36);
+        c.rect(0.0, 55.0, 1200.0, 1.0, 0.0, 0x28547b);
+        c.disk(37.0, 29.0, 0.72, BLUE);
+        c.text(
+            include_bytes!("../assets/header.alpha"),
+            67,
+            17,
+            WHITE,
+            false,
+        );
+        c.rect(181.0, 85.0, 838.0, 646.0, 24.0, 0x07162a);
+        c.outline(181.0, 77.0, 838.0, 646.0, 24.0, 1.5, 0x285c8c, CARD);
+        c.disk(600.0, 123.0, 1.15, BLUE);
+        c.text(
+            include_bytes!("../assets/title.alpha"),
+            600,
+            154,
+            WHITE,
+            true,
+        );
+        c.text(
+            include_bytes!("../assets/subtitle.alpha"),
+            600,
+            207,
+            MUTED,
+            true,
+        );
+        c.pixels
+    })
+}
+
 // Interpolate packed RGB pixels with an 8-bit fractional weight.
-fn mix(a: u32, b: u32, weight: u32) -> u32 {
+pub fn mix(a: u32, b: u32, weight: u32) -> u32 {
     let inv = 256 - weight;
     let rb = (((a & 0x00ff00ff) * inv + (b & 0x00ff00ff) * weight) >> 8) & 0x00ff00ff;
     let g = (((a & 0x0000ff00) * inv + (b & 0x0000ff00) * weight) >> 8) & 0x0000ff00;

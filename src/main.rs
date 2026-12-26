@@ -281,6 +281,7 @@ mod platform {
         ) -> Window;
         fn XStoreName(d: *mut Display, w: Window, name: *const c_char) -> c_int;
         fn XSelectInput(d: *mut Display, w: Window, mask: c_long) -> c_int;
+        fn XSetWindowBackgroundPixmap(d: *mut Display, w: Window, pixmap: c_ulong) -> c_int;
         fn XCreateFontCursor(d: *mut Display, shape: c_uint) -> c_ulong;
         fn XDefineCursor(d: *mut Display, w: Window, cursor: c_ulong) -> c_int;
         fn XFreeCursor(d: *mut Display, cursor: c_ulong) -> c_int;
@@ -364,6 +365,7 @@ mod platform {
             let depth = XDefaultDepth(d, screen);
             assert_eq!(depth, 24, "A 24-bit TrueColor X display is required");
             let w = XCreateSimpleWindow(d, XRootWindow(d, screen), 0, 0, 1200, 760, 0, 0, 0x06162c);
+            XSetWindowBackgroundPixmap(d, w, 0);
             XStoreName(d, w, c"OS Flash Utility".as_ptr());
             XSelectInput(d, w, (1 << 2) | (1 << 6) | (1 << 15) | (1 << 17));
             let hand = XCreateFontCursor(d, 60);
@@ -392,6 +394,8 @@ mod platform {
             let mut target: Option<usize> = None;
             let mut expanded = false;
             let mut offset: usize = 0;
+            let mut previous_frame: Option<(u32, u32, Vec<u32>)> = None;
+            let mut animate = false;
             XMapWindow(d, w);
             loop {
                 let mut event = Event { data: [0; 24] };
@@ -479,6 +483,7 @@ mod platform {
                         );
                         let scale = (width as f64 / 1200.0).min(height as f64 / 760.0);
                         if scale > 0.0 {
+                            let before = (step, target, expanded, offset);
                             let px =
                                 (button.x as f64 - (width as f64 - 1200.0 * scale) / 2.0) / scale;
                             let py =
@@ -531,8 +536,12 @@ mod platform {
                                 step = 2;
                             }
                             // Validate is intentionally inactive for now.
-                            design = super::ui::render_home(step, &disks, target, expanded, offset);
-                            XClearArea(d, w, 0, 0, 0, 0, 1);
+                            if before != (step, target, expanded, offset) {
+                                design =
+                                    super::ui::render_home(step, &disks, target, expanded, offset);
+                                animate = true;
+                                XClearArea(d, w, 0, 0, 0, 0, 1);
+                            }
                         }
                     }
                     12 | 22 => {
@@ -560,38 +569,64 @@ mod platform {
                             continue;
                         }
                         let pixels = super::ui::fit(&design, width as usize, height as usize);
-                        let bytes = pixels.len() * 4;
-                        let data = malloc(bytes);
-                        if data.is_null() {
-                            continue;
-                        }
-                        std::ptr::copy_nonoverlapping(
-                            pixels.as_ptr().cast::<u8>(),
-                            data.cast::<u8>(),
-                            bytes,
-                        );
-                        let image = XCreateImage(
-                            d,
-                            visual,
-                            depth as c_uint,
-                            2,
-                            0,
-                            data.cast(),
-                            width,
-                            height,
-                            32,
-                            0,
-                        );
-                        if !image.is_null() {
-                            XPutImage(d, w, gc, image, 0, 0, 0, 0, width, height);
-                            XDestroyImage(image);
-                            XFlush(d);
-                        } else {
-                            extern "C" {
-                                fn free(ptr: *mut c_void);
+                        let old = previous_frame
+                            .as_ref()
+                            .filter(|(w, h, _)| animate && *w == width && *h == height);
+                        let frames = if old.is_some() { 8 } else { 1 };
+                        for frame in 1..=frames {
+                            let blended;
+                            let current =
+                                if let Some((_, _, previous)) = old.filter(|_| frame < frames) {
+                                    let t = frame as f32 / frames as f32;
+                                    let weight = ((t * t * (3.0 - 2.0 * t)) * 256.0) as u32;
+                                    blended = previous
+                                        .iter()
+                                        .zip(&pixels)
+                                        .map(|(&a, &b)| super::ui::mix(a, b, weight))
+                                        .collect::<Vec<_>>();
+                                    &blended
+                                } else {
+                                    &pixels
+                                };
+                            let bytes = current.len() * 4;
+                            let data = malloc(bytes);
+                            if data.is_null() {
+                                break;
                             }
-                            free(data);
+                            std::ptr::copy_nonoverlapping(
+                                current.as_ptr().cast::<u8>(),
+                                data.cast::<u8>(),
+                                bytes,
+                            );
+                            let image = XCreateImage(
+                                d,
+                                visual,
+                                depth as c_uint,
+                                2,
+                                0,
+                                data.cast(),
+                                width,
+                                height,
+                                32,
+                                0,
+                            );
+                            if !image.is_null() {
+                                XPutImage(d, w, gc, image, 0, 0, 0, 0, width, height);
+                                XDestroyImage(image);
+                                XFlush(d);
+                            } else {
+                                extern "C" {
+                                    fn free(ptr: *mut c_void);
+                                }
+                                free(data);
+                                break;
+                            }
+                            if frame < frames {
+                                std::thread::sleep(std::time::Duration::from_millis(16));
+                            }
                         }
+                        previous_frame = Some((width, height, pixels));
+                        animate = false;
                     }
                     33 if (*(std::ptr::addr_of!(event).cast::<ClientMessage>())).data[0]
                         as c_ulong
