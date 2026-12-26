@@ -281,6 +281,9 @@ mod platform {
         ) -> Window;
         fn XStoreName(d: *mut Display, w: Window, name: *const c_char) -> c_int;
         fn XSelectInput(d: *mut Display, w: Window, mask: c_long) -> c_int;
+        fn XCreateFontCursor(d: *mut Display, shape: c_uint) -> c_ulong;
+        fn XDefineCursor(d: *mut Display, w: Window, cursor: c_ulong) -> c_int;
+        fn XFreeCursor(d: *mut Display, cursor: c_ulong) -> c_int;
         fn XInternAtom(d: *mut Display, name: *const c_char, only: c_int) -> c_ulong;
         fn XSetWMProtocols(d: *mut Display, w: Window, atoms: *mut c_ulong, count: c_int) -> c_int;
         fn XChangeProperty(
@@ -362,7 +365,11 @@ mod platform {
             assert_eq!(depth, 24, "A 24-bit TrueColor X display is required");
             let w = XCreateSimpleWindow(d, XRootWindow(d, screen), 0, 0, 1200, 760, 0, 0, 0x06162c);
             XStoreName(d, w, c"OS Flash Utility".as_ptr());
-            XSelectInput(d, w, (1 << 2) | (1 << 15) | (1 << 17));
+            XSelectInput(d, w, (1 << 2) | (1 << 6) | (1 << 15) | (1 << 17));
+            let hand = XCreateFontCursor(d, 60);
+            let arrow = XCreateFontCursor(d, 68);
+            XDefineCursor(d, w, arrow);
+            let mut pointing = false;
             let mut close = XInternAtom(d, c"WM_DELETE_WINDOW".as_ptr(), 0);
             XSetWMProtocols(d, w, &mut close, 1);
             // Request fullscreen from an EWMH-compatible window manager.
@@ -390,6 +397,64 @@ mod platform {
                 let mut event = Event { data: [0; 24] };
                 XNextEvent(d, &mut event);
                 match event.kind {
+                    6 => {
+                        let motion = &*std::ptr::addr_of!(event).cast::<ButtonEvent>();
+                        let (
+                            mut root,
+                            mut x,
+                            mut y,
+                            mut width,
+                            mut height,
+                            mut border,
+                            mut depth_out,
+                        ) = (0, 0, 0, 0, 0, 0, 0);
+                        XGetGeometry(
+                            d,
+                            w,
+                            &mut root,
+                            &mut x,
+                            &mut y,
+                            &mut width,
+                            &mut height,
+                            &mut border,
+                            &mut depth_out,
+                        );
+                        let scale = (width as f64 / 1200.0).min(height as f64 / 760.0);
+                        if scale > 0.0 {
+                            let px =
+                                (motion.x as f64 - (width as f64 - 1200.0 * scale) / 2.0) / scale;
+                            let py =
+                                (motion.y as f64 - (height as f64 - 760.0 * scale) / 2.0) / scale;
+                            let active = (step == 0
+                                && (350.0..850.0).contains(&px)
+                                && (400.0..550.0).contains(&py))
+                                || (step > 0
+                                    && (219.0..267.0).contains(&px)
+                                    && (655.0..697.0).contains(&py))
+                                || (step == 1
+                                    && (350.0..850.0).contains(&px)
+                                    && (458.0..506.0).contains(&py))
+                                || (step == 1
+                                    && target.is_some()
+                                    && (494.0..706.0).contains(&px)
+                                    && (538.0..587.0).contains(&py))
+                                || (step == 2
+                                    && (506.0..694.0).contains(&px)
+                                    && (538.0..587.0).contains(&py))
+                                || (step == 1
+                                    && expanded
+                                    && (350.0..850.0).contains(&px)
+                                    && py >= 510.0
+                                    && py
+                                        < 510.0
+                                            + disks.len().saturating_sub(offset).min(6) as f64
+                                                * 38.0);
+                            if active != pointing {
+                                pointing = active;
+                                XDefineCursor(d, w, if active { hand } else { arrow });
+                            }
+                        }
+                    }
                     4 => {
                         let button = &*std::ptr::addr_of!(event).cast::<ButtonEvent>();
                         let (
@@ -418,7 +483,14 @@ mod platform {
                                 (button.x as f64 - (width as f64 - 1200.0 * scale) / 2.0) / scale;
                             let py =
                                 (button.y as f64 - (height as f64 - 760.0 * scale) / 2.0) / scale;
-                            if step == 0
+                            if step > 0
+                                && button.button == 1
+                                && (219.0..267.0).contains(&px)
+                                && (655.0..697.0).contains(&py)
+                            {
+                                step -= 1;
+                                expanded = false;
+                            } else if step == 0
                                 && button.button == 1
                                 && (350.0..850.0).contains(&px)
                                 && (400.0..550.0).contains(&py)
@@ -459,11 +531,8 @@ mod platform {
                                 step = 2;
                             }
                             // Validate is intentionally inactive for now.
-                            if step != 0 {
-                                design =
-                                    super::ui::render_home(step, &disks, target, expanded, offset);
-                                XClearArea(d, w, 0, 0, 0, 0, 1);
-                            }
+                            design = super::ui::render_home(step, &disks, target, expanded, offset);
+                            XClearArea(d, w, 0, 0, 0, 0, 1);
                         }
                     }
                     12 | 22 => {
@@ -534,6 +603,8 @@ mod platform {
                 }
             }
             XFreeGC(d, gc);
+            XFreeCursor(d, hand);
+            XFreeCursor(d, arrow);
             XCloseDisplay(d);
         }
     }

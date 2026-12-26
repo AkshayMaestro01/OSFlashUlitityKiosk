@@ -287,7 +287,13 @@ fn render_state(
                 MUTED,
                 false,
             );
-            c.mono("Windows 11 IoT Enterprise", 350, 394, WHITE, 40);
+            c.text(
+                include_bytes!("../assets/iot.alpha"),
+                350,
+                394,
+                WHITE,
+                false,
+            );
             c.text(
                 include_bytes!("../assets/disklabel.alpha"),
                 350,
@@ -346,7 +352,13 @@ fn render_state(
                 MUTED,
                 false,
             );
-            c.mono("Windows 11 IoT Enterprise", 350, 394, WHITE, 40);
+            c.text(
+                include_bytes!("../assets/iot.alpha"),
+                350,
+                394,
+                WHITE,
+                false,
+            );
             c.text(
                 include_bytes!("../assets/diskselectedlabel.alpha"),
                 350,
@@ -366,6 +378,12 @@ fn render_state(
                 true,
             );
         }
+    }
+    if step > 0 {
+        c.outline(219.0, 655.0, 48.0, 42.0, 8.0, 1.5, 0x396a98, 0x102b49);
+        c.line(251.0, 676.0, 234.0, 676.0, 2.5, WHITE);
+        c.line(234.0, 676.0, 241.0, 669.0, 2.5, WHITE);
+        c.line(234.0, 676.0, 241.0, 683.0, 2.5, WHITE);
     }
     c.pixels
 }

@@ -34,7 +34,7 @@ font = ImageFont.truetype('C:/Windows/Fonts/consola.ttf', 17 * SCALE)
 cw, ch = 11 * SCALE, 23 * SCALE
 atlas = Image.new('L', (cw, ch * 95))
 for i in range(95):
- ImageDraw.Draw(atlas).text((0, i*ch), chr(i+32), font=font, fill=255, anchor='lt')
+ ImageDraw.Draw(atlas).text((0, i*ch + 17*SCALE), chr(i+32), font=font, fill=255, anchor='ls')
 Path('assets/ascii.alpha').write_bytes(struct.pack('<HH', cw, ch)+atlas.tobytes())
 
 items_extra = {
