@@ -175,6 +175,52 @@ impl Canvas {
     }
 }
 
+// Wrap at glyph boundaries, preferring spaces for readable card text.
+fn wrap_card_text(text: &str, width: usize, max_lines: usize) -> Vec<String> {
+    if width == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let chars = word
+            .chars()
+            .map(|c| if c.is_ascii() { c } else { '?' })
+            .collect::<Vec<_>>();
+        if !line.is_empty() && line.len() + 1 + chars.len() <= width {
+            line.push(' ');
+            line.extend(chars);
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        for chunk in chars.chunks(width) {
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            line.extend(chunk);
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        let last = lines.last_mut().unwrap();
+        last.truncate(width.saturating_sub(3));
+        last.push_str(&"..."[..width.min(3)]);
+    }
+    lines
+}
+
+fn card_text_width() -> usize {
+    let atlas = include_bytes!("../assets/ascii.alpha");
+    let glyph_width = u16::from_le_bytes([atlas[0], atlas[1]]) as usize;
+    // Leave a right margin inside the kiosk panel.
+    (930 - 300) * SCALE / glyph_width
+}
+
 pub fn render() -> Vec<u32> {
     render_state(0, &[], None, false, 0, None)
 }
@@ -408,13 +454,12 @@ fn render_state(
             if let Some(v) = validation {
                 if let Some(f) = &v.flash {
                     c.mono(&f.status, 300, 344, BLUE, 65);
-                    let detail = f.detail.chars().collect::<Vec<_>>();
-                    for (i, chunk) in detail.chunks(70).take(2).enumerate() {
-                        let line = chunk.iter().collect::<String>();
+                    let detail = wrap_card_text(&f.detail, card_text_width(), 2);
+                    for (i, line) in detail.iter().enumerate() {
                         c.mono(
-                            &line,
+                            line,
                             300,
-                            373 + i as i32 * 19,
+                            373 + i as i32 * 24,
                             if f.failed {
                                 0xff6878
                             } else if !f.busy && !f.completed {
@@ -425,9 +470,9 @@ fn render_state(
                             70,
                         );
                     }
-                    c.mono(&f.progress, 300, 415, WHITE, 75);
+                    c.mono(&f.progress, 300, 425, WHITE, card_text_width());
                     for (i, line) in f.stages.iter().take(5).enumerate() {
-                        c.mono(line, 300, 444 + i as i32 * 27, MUTED, 70);
+                        c.mono(line, 300, 454 + i as i32 * 25, MUTED, card_text_width());
                     }
                     if f.busy && f.status == "PreflightValidation" {
                         c.rect(590.0, 620.0, 290.0, 42.0, 8.0, BLUE);
@@ -582,4 +627,27 @@ pub fn fit(source: &[u32], width: usize, height: usize) -> Vec<u32> {
         }
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warning_wraps_inside_card() {
+        let warning = "WARNING: All existing partitions and data on the selected target disk will be permanently overwritten.";
+        let width = card_text_width();
+        let lines = wrap_card_text(warning, width, 2);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|line| line.len() <= width));
+        assert_eq!(lines.join(" "), warning);
+    }
+
+    #[test]
+    fn long_details_are_bounded() {
+        let lines = wrap_card_text(&"x".repeat(1000), 20, 2);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|line| line.len() <= 20));
+        assert!(lines[1].ends_with("..."));
+    }
 }
