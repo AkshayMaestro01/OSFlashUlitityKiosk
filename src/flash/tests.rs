@@ -219,3 +219,42 @@ fn sparse_bundle_reconstructs_and_rejects_invalid_data() {
         .read_to_end(&mut Vec::new())
         .is_err());
 }
+
+#[test]
+fn scheduled_check_requires_explicit_approval_and_matching_source_hash() {
+    let digest = [0xabu8; 32];
+    let hash = "ab".repeat(32);
+    let msg = "Failed to open volume.\n Volume is scheduled for check.\n";
+    assert!(scheduled_check_allowed(
+        msg,
+        true,
+        Some(&hash),
+        Some(digest)
+    ));
+    assert!(!scheduled_check_allowed(
+        msg,
+        false,
+        Some(&hash),
+        Some(digest)
+    ));
+    assert!(!scheduled_check_allowed(msg, true, None, Some(digest)));
+    assert!(!scheduled_check_allowed(msg, true, Some(&hash), None));
+    assert!(!scheduled_check_allowed(
+        msg,
+        true,
+        Some(&"00".repeat(32)),
+        Some(digest)
+    ));
+    assert!(!scheduled_check_allowed(
+        "The NTFS partition is hibernated.",
+        true,
+        Some(&hash),
+        Some(digest)
+    ));
+    assert!(!scheduled_check_allowed(
+        "Volume is scheduled for check. Corrupt",
+        true,
+        Some(&hash),
+        Some(digest)
+    ));
+}

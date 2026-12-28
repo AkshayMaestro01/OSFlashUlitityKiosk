@@ -185,6 +185,12 @@ impl Linux {
         if Some(&stamp) != fresh.source_stamp.as_ref() {
             return Err("source changed after preflight".into());
         }
+        if std::env::var_os("OSFLASH_ALLOW_SCHEDULED_NTFS_CHECK").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+            && image.raw_sha.is_none()
+        {
+            return Err("scheduled-check approval requires a trusted manifest image SHA-256; target untouched".into());
+        }
         let raw_path = image_catalog::checked_file(&image, &image.raw, image.raw_bytes)?;
         let raw = File::open(&raw_path).map_err(|e| e.to_string())?;
         let sparse = if std::env::var_os("OSFLASH_USE_SPARSE").as_deref()
@@ -984,31 +990,43 @@ impl Backend for Linux {
                 let path = self.role_path(Role::Windows)?;
                 let size = self.plan.planned_windows_bytes;
                 self.ntfs_geometry(&path, size, false)?;
-                self.cmd("ntfsinfo", vec!["-m".into(), path.clone()])?;
-                self.cmd(
-                    "ntfsresize",
-                    vec!["--info".into(), "--no-action".into(), path.clone()],
-                )?;
-                self.cmd(
-                    "ntfsresize",
-                    vec![
-                        "--no-action".into(),
-                        "--size".into(),
-                        size.to_string(),
-                        path.clone(),
-                    ],
-                )?;
+                let info = self.cmd("ntfsinfo", vec!["-m".into(), path.clone()]);
+                let scheduled = match info {
+                    Ok(_) => false,
+                    Err(ref error) if scheduled_check_allowed(
+                        error,
+                        std::env::var_os("OSFLASH_ALLOW_SCHEDULED_NTFS_CHECK").as_deref() == Some(std::ffi::OsStr::new("1")),
+                        self.image.raw_sha.as_deref(),
+                        self.raw_digest,
+                    ) => {
+                        self.diagnostics.push("Operator approved scheduled-check image; read-only resize checks required".into());
+                        self.cmd("ntfsinfo", vec!["--force".into(), "-m".into(), path.clone()])?;
+                        true
+                    }
+                    Err(error) => return Err(format!("{error}. Verify and recapture a clean Windows image, or review the documented scheduled-check policy")),
+                };
+                let mut info_args = vec!["--info".into(), "--no-action".into()];
+                if scheduled {
+                    info_args.push("--force".into());
+                }
+                info_args.push(path.clone());
+                self.cmd("ntfsresize", info_args)?;
+                let mut test_args = vec!["--no-action".into(), "--size".into(), size.to_string()];
+                if scheduled {
+                    test_args.push("--force".into());
+                }
+                test_args.push(path.clone());
+                self.cmd("ntfsresize", test_args)?;
                 self.guard()?;
                 self.role_path(Role::Windows)?;
-                self.cmd(
-                    "ntfsresize",
-                    vec![
-                        "--force".into(),
-                        "--size".into(),
-                        size.to_string(),
-                        path.clone(),
-                    ],
-                )?;
+                let mut resize_args = vec!["--force".into()];
+                // A dirty volume consumes one force flag for the check and
+                // another for the noninteractive confirmation.
+                if scheduled {
+                    resize_args.push("--force".into());
+                }
+                resize_args.extend(["--size".into(), size.to_string(), path.clone()]);
+                self.cmd("ntfsresize", resize_args)?;
                 self.sync()?;
                 self.ntfs_geometry(&path, size, true)?;
             }
@@ -1086,7 +1104,18 @@ impl Backend for Linux {
                     ("/Windows/System32/config", "SYSTEM"),
                     ("/Windows/System32", "winload.efi"),
                 ] {
-                    let out = self.cmd("ntfsls", vec!["-p".into(), dir.into(), win.clone()])?;
+                    // Read-only listing after a successful resize may encounter its scheduled check.
+                    let out = self.cmd(
+                        "ntfsls",
+                        vec![
+                            "--force".into(),
+                            "-a".into(),
+                            "-s".into(),
+                            "-p".into(),
+                            dir.into(),
+                            win.clone(),
+                        ],
+                    )?;
                     if !out.lines().any(|l| l.trim().eq_ignore_ascii_case(name)) {
                         return Err(format!("missing Windows file {name}"));
                     }

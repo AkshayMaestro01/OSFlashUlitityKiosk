@@ -273,6 +273,42 @@ pub fn compare_exact<A: std::io::Read, B: std::io::Read>(
     Ok(())
 }
 
+// A dirty/check flag alone cannot establish that a volume is healthy.
+// Permit the scheduled-check path only for an explicitly approved, independently
+// hashed image. A successful read-only ntfsresize check is still mandatory.
+pub fn scheduled_check_allowed(
+    diagnostic: &str,
+    approved: bool,
+    expected: Option<&str>,
+    written: Option<[u8; 32]>,
+) -> bool {
+    if !approved
+        || [
+            "hibernat",
+            "corrupt",
+            "inconsistent",
+            "unclean",
+            "bad sector",
+            "input/output",
+        ]
+        .iter()
+        .any(|word| diagnostic.to_ascii_lowercase().contains(word))
+        || !diagnostic
+            .lines()
+            .any(|line| line.trim() == "Volume is scheduled for check.")
+    {
+        return false;
+    }
+    let (Some(expected), Some(written)) = (expected, written) else {
+        return false;
+    };
+    let actual = written
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    expected.len() == 64 && expected.eq_ignore_ascii_case(&actual)
+}
+
 // Optional offline bundle format. Each 1 MiB block is stored as either a
 // zero marker or a literal block. The reconstructed stream is checked against
 // the independently recorded RAW SHA-256 before proceeding.

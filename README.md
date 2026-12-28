@@ -268,3 +268,18 @@ The bundle omits zero blocks on USB only. It still writes reconstructed zeros to
 ### Partition discovery after GPT changes
 
 An IPC run stopped in RepairingGpt after GPT verification succeeded because a global `udevadm settle` timed out. The worker now waits up to 30 seconds for the selected target's expected partition numbers, parent and exact sector geometry after the kernel table reread. Unrelated udev activity no longer blocks the workflow. If the target partitions do not appear with the expected geometry, the worker still stops safely.
+
+### Windows volume scheduled for check
+
+If ExpandingWindows stops with "Volume is scheduled for check", the source Windows NTFS volume carries a consistency-check flag. This flag alone cannot establish that the filesystem is healthy. The preferred remedy is to check the reference Windows installation with `chkdsk C: /f`, complete any required reboot and checks, shut down cleanly, and capture a new offline image. Update its manifest size, layout and trusted SHA-256 as required.
+
+For a reference image independently confirmed clean and approved for deployment, the kiosk supports an explicit scheduled-check exception. Set the trusted RAW SHA-256 in `image.sha256` in the manifest, then add the following systemd service override
+
+```ini
+[Service]
+Environment=OSFLASH_ALLOW_SCHEDULED_NTFS_CHECK=1
+```
+
+Use `sudo systemctl edit os-flash-kiosk.service`, then `sudo systemctl daemon-reload` and restart the kiosk when no flash is active. The exception requires an exact scheduled-check diagnostic and a matching streamed RAW SHA-256. It performs read-only forced NTFS information and resize checks before the real resize. Other errors stop the installation. A matching hash establishes identity only, and these checks cannot replace Windows chkdsk or establish that the source was clean. Disable the override after the approved deployment. The utility never clears dirty flags or uses ntfsfix to bypass the check. Windows may run a consistency check on first boot after resizing.
+
+The exception does not resume an interrupted installation. Preserve any needed target data and reports before a new explicitly confirmed full flash. An NTFS label visible in lsblk after a failed run can be a stale signature; it does not prove Data provisioning completed.
