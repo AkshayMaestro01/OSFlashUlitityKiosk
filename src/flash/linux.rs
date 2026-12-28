@@ -105,6 +105,8 @@ pub struct Linux {
     rdev: u64,
     diskseq: u64,
     raw: File,
+    sparse: Option<File>,
+    raw_digest: Option<[u8; 32]>,
     source_guid: String,
     data_guid: String,
     journal: File,
@@ -156,7 +158,6 @@ impl Linux {
             "swapon",
             "wipefs",
             "partprobe",
-            "udevadm",
             "ntfsresize",
             "ntfsinfo",
             "ntfsls",
@@ -186,6 +187,47 @@ impl Linux {
         }
         let raw_path = image_catalog::checked_file(&image, &image.raw, image.raw_bytes)?;
         let raw = File::open(&raw_path).map_err(|e| e.to_string())?;
+        let sparse = if std::env::var_os("OSFLASH_USE_SPARSE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            let expected = image
+                .raw_sha
+                .as_ref()
+                .ok_or("sparse mode requires trusted manifest image SHA-256")?;
+            let bundle_path = PathBuf::from(format!("{}.osfs", raw_path.display()))
+                .canonicalize()
+                .map_err(|e| format!("sparse bundle: {e}"))?;
+            if !bundle_path.starts_with(&image.directory) || !bundle_path.is_file() {
+                return Err(
+                    "sparse bundle must be a regular file inside the image directory".into(),
+                );
+            }
+            let mut file = File::open(bundle_path).map_err(|e| e.to_string())?;
+            let mut reader = SparseReader::new(
+                file.try_clone().map_err(|e| e.to_string())?,
+                image.raw_bytes,
+            )
+            .map_err(|e| e.to_string())?;
+            let digest = read_digest(&mut reader, image.raw_bytes, |_| {
+                if runner.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    Err("cancelled".into())
+                } else {
+                    Ok(())
+                }
+            })?;
+            let actual = digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err("sparse bundle SHA-256 differs from manifest; target untouched".into());
+            }
+            drop(reader);
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            Some(file)
+        } else {
+            None
+        };
         let target = approved.target.clone();
         let plan = approved.plan.clone().ok_or("missing plan")?;
         let sys = PathBuf::from("/sys/dev/block").join(&target.major_minor);
@@ -327,6 +369,8 @@ impl Linux {
             rdev,
             diskseq,
             raw,
+            sparse,
+            raw_digest: None,
             source_guid,
             data_guid,
             journal,
@@ -464,8 +508,24 @@ impl Linux {
             self.guard()?;
             self.cmd("partprobe", vec![path])?;
         }
-        self.cmd("udevadm", args(&["settle"]))?;
+        // A global udev settle can wait on unrelated devices indefinitely.
+        // Callers instead wait for the selected target's exact geometry.
         Ok(())
+    }
+    fn wait_partitions(&self, expected: &[(usize, u64, u64)]) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let missing = expected
+                .iter()
+                .find_map(|&(number, start, end)| self.partition_path(number, start, end).err());
+            match missing {
+                None => return Ok(()),
+                Some(error) if Instant::now() >= deadline => {
+                    return Err(format!("target partition discovery timed out: {error}"));
+                }
+                Some(_) => std::thread::sleep(Duration::from_millis(200)),
+            }
+        }
     }
     fn partition_path(&self, number: usize, start: u64, end: u64) -> Result<String, String> {
         let nodes = disk::topology(&self.runner)?;
@@ -647,8 +707,8 @@ impl Linux {
                 })
             {
                 return Err(format!(
-                    "GPT geometry or identity mismatch at partition {}",
-                    p.number
+                    "GPT geometry or identity mismatch at partition {} (preview={pretend}); expected {}..{} type {}, observed: {out}",
+                    p.number, p.start, p.end, p.type_guid
                 ));
             }
         }
@@ -773,39 +833,78 @@ impl Backend for Linux {
                 self.disk
                     .seek(SeekFrom::Start(0))
                     .map_err(|e| e.to_string())?;
+                let size = self.image.raw_bytes;
+                let source: Box<dyn Read + Send> = if let Some(bundle) = self.sparse.as_mut() {
+                    bundle.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+                    Box::new(
+                        SparseReader::new(bundle.try_clone().map_err(|e| e.to_string())?, size)
+                            .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    Box::new(self.raw.try_clone().map_err(|e| e.to_string())?)
+                };
                 let t = Instant::now();
                 let mut last = Instant::now();
-                let mut done = 0u64;
-                let mut buf = vec![0u8; 4 * 1024 * 1024];
-                while done < self.image.raw_bytes {
-                    let n = (self.image.raw_bytes - done).min(buf.len() as u64) as usize;
-                    self.raw
-                        .read_exact(&mut buf[..n])
-                        .map_err(|e| format!("source read at {done}: {e}"))?;
+                let digest = stream_digest(source, size, |block, offset| {
                     self.disk
-                        .write_all(&buf[..n])
-                        .map_err(|e| format!("target write at {done}: {e}"))?;
-                    done += n as u64;
-                    if last.elapsed() >= Duration::from_secs(2) || done == self.image.raw_bytes {
+                        .write_all(block)
+                        .map_err(|e| format!("target write at {offset}: {e}"))?;
+                    let done = offset + block.len() as u64;
+                    if last.elapsed() >= Duration::from_secs(2) || done == size {
                         self.guard()?;
                         notify(Progress {
                             stage,
                             bytes: done,
+                            total: Some(size),
+                            elapsed_ms: t.elapsed().as_millis(),
+                        });
+                        last = Instant::now();
+                    }
+                    Ok(())
+                })?;
+                self.sync()?;
+                if let Some(expected) = &self.image.raw_sha {
+                    let actual = digest
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>();
+                    if !actual.eq_ignore_ascii_case(expected) {
+                        return Err("written source SHA-256 differs from manifest".into());
+                    }
+                }
+                self.diagnostics.push(format!(
+                    "RAW source SHA-256: {}",
+                    digest
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                ));
+                self.raw_digest = Some(digest);
+            }
+            Stage::VerifyingRawImage => {
+                let expected = self.raw_digest.ok_or("missing source digest")?;
+                let mut target = self.disk.try_clone().map_err(|e| e.to_string())?;
+                target.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+                let t = Instant::now();
+                let mut last = Instant::now();
+                let actual = read_digest(&mut target, self.image.raw_bytes, |bytes| {
+                    if last.elapsed() >= Duration::from_secs(2) || bytes == self.image.raw_bytes {
+                        self.guard()?;
+                        notify(Progress {
+                            stage,
+                            bytes,
                             total: Some(self.image.raw_bytes),
                             elapsed_ms: t.elapsed().as_millis(),
                         });
                         last = Instant::now();
                     }
+                    Ok(())
+                })?;
+                if actual != expected {
+                    return Err("target read-back SHA-256 mismatch".into());
                 }
-                self.sync()?;
-            }
-            Stage::VerifyingRawImage => {
-                let mut a = self.raw.try_clone().map_err(|e| e.to_string())?;
-                let mut b = self.disk.try_clone().map_err(|e| e.to_string())?;
-                a.seek(SeekFrom::Start(0))
-                    .and_then(|_| b.seek(SeekFrom::Start(0)))
-                    .map_err(|e| e.to_string())?;
-                self.compare(a, b, self.image.raw_bytes, stage, notify)?;
+                self.diagnostics
+                    .push("Full target read-back SHA-256 matched source stream".into());
             }
             Stage::RepairingGpt => {
                 self.target_cmd("sgdisk", args(&["--move-second-header"]))?;
@@ -815,9 +914,14 @@ impl Backend for Linux {
                     return Err(verify);
                 }
                 self.refresh()?;
-                for i in 0..4 {
-                    self.source_part(i)?;
-                }
+                let expected = self
+                    .image
+                    .partitions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (i + 1, p.start, p.end))
+                    .collect::<Vec<_>>();
+                self.wait_partitions(&expected)?;
             }
             Stage::BackingUpSystemPartitions => self.save_system(notify)?,
             Stage::ReallocatingPartitions => {
@@ -831,10 +935,14 @@ impl Backend for Linux {
                     return Err(verify);
                 }
                 self.refresh()?;
+                let expected = self
+                    .plan
+                    .partitions
+                    .iter()
+                    .map(|p| (p.number, p.start, p.end))
+                    .collect::<Vec<_>>();
+                self.wait_partitions(&expected)?;
                 self.verify_table(false)?;
-                for p in &self.plan.partitions {
-                    self.partition_path(p.number, p.start, p.end)?;
-                }
             }
             Stage::RestoringRecovery => {
                 let path = self.role_path(Role::Recovery)?;

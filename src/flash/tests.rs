@@ -141,3 +141,81 @@ fn every_stage_requires_a_durable_checkpoint() {
         assert_eq!(backend.calls, STAGES[..index]);
     }
 }
+
+#[test]
+fn streamed_digest_matches_readback_without_second_source_read() {
+    use sha2::{Digest, Sha256};
+    let data = (0..10_000_003u32)
+        .map(|n| (n % 251) as u8)
+        .collect::<Vec<_>>();
+    let mut destination = Vec::new();
+    let digest = stream_digest(
+        Cursor::new(data.clone()),
+        data.len() as u64,
+        |block, offset| {
+            assert_eq!(offset, destination.len() as u64);
+            destination.extend_from_slice(block);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&data)));
+    assert_eq!(
+        read_digest(
+            &mut Cursor::new(&destination),
+            data.len() as u64,
+            |_| Ok(())
+        )
+        .unwrap(),
+        digest
+    );
+    destination[42] ^= 1;
+    assert_ne!(
+        read_digest(
+            &mut Cursor::new(&destination),
+            data.len() as u64,
+            |_| Ok(())
+        )
+        .unwrap(),
+        digest
+    );
+}
+
+#[test]
+fn digest_stream_errors_stop_processing() {
+    assert!(stream_digest(Cursor::new(b"short"), 20, |_, _| Ok(())).is_err());
+    assert!(stream_digest(Cursor::new(b"data"), 4, |_, _| Err("write failed".into())).is_err());
+    assert!(read_digest(&mut Cursor::new(b"short"), 20, |_| Ok(())).is_err());
+    assert!(read_digest(&mut Cursor::new(b"data"), 4, |_| Err("guard failed".into())).is_err());
+}
+
+#[test]
+fn sparse_bundle_reconstructs_and_rejects_invalid_data() {
+    use std::io::Read;
+    let size = 1024 * 1024 + 3u64;
+    let mut bundle = b"OSFSB001".to_vec();
+    bundle.extend_from_slice(&size.to_le_bytes());
+    bundle.push(0);
+    bundle.extend_from_slice(&[1, 7, 8, 9]);
+    let mut out = Vec::new();
+    SparseReader::new(Cursor::new(bundle.clone()), size)
+        .unwrap()
+        .read_to_end(&mut out)
+        .unwrap();
+    assert_eq!(out.len(), size as usize);
+    assert!(out[..1024 * 1024].iter().all(|b| *b == 0));
+    assert_eq!(&out[1024 * 1024..], &[7, 8, 9]);
+    bundle.push(42);
+    assert!(SparseReader::new(Cursor::new(bundle.clone()), size)
+        .unwrap()
+        .read_to_end(&mut Vec::new())
+        .is_err());
+    assert!(SparseReader::new(Cursor::new(bundle), size + 1).is_err());
+    let mut invalid = b"OSFSB001".to_vec();
+    invalid.extend_from_slice(&1u64.to_le_bytes());
+    invalid.push(3);
+    assert!(SparseReader::new(Cursor::new(invalid), 1)
+        .unwrap()
+        .read_to_end(&mut Vec::new())
+        .is_err());
+}

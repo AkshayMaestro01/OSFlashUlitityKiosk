@@ -1059,7 +1059,6 @@ pub fn run(
                 "mdadm",
                 "efibootmgr",
                 "partprobe",
-                "udevadm",
                 "sha256sum",
                 "lspci",
             ];

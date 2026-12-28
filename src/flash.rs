@@ -196,9 +196,10 @@ pub fn execute(backend: &mut dyn Backend, progress: &dyn Fn(Progress)) -> Outcom
             elapsed_ms: 0,
         });
         if let Err(e) = backend.perform(stage, progress) {
-            let reason = match backend.checkpoint(Stage::Failed, modified, Some(&e)) {
-                Ok(()) => e,
-                Err(j) => format!("{e}; journal failure: {j}"),
+            let failure = format!("{}: {e}", stage.name());
+            let reason = match backend.checkpoint(Stage::Failed, modified, Some(&failure)) {
+                Ok(()) => failure,
+                Err(j) => format!("{failure}; journal failure: {j}"),
             };
             return Outcome {
                 stage: Stage::Failed,
@@ -270,6 +271,152 @@ pub fn compare_exact<A: std::io::Read, B: std::io::Read>(
         progress(done);
     }
     Ok(())
+}
+
+// Optional offline bundle format. Each 1 MiB block is stored as either a
+// zero marker or a literal block. The reconstructed stream is checked against
+// the independently recorded RAW SHA-256 before proceeding.
+pub struct SparseReader<R> {
+    input: R,
+    remaining: u64,
+    block: Vec<u8>,
+    offset: usize,
+}
+impl<R: std::io::Read> SparseReader<R> {
+    pub fn new(mut input: R, expected_size: u64) -> std::io::Result<Self> {
+        use std::io::{Error, ErrorKind};
+        let mut header = [0u8; 16];
+        input.read_exact(&mut header)?;
+        if &header[..8] != b"OSFSB001"
+            || u64::from_le_bytes(header[8..].try_into().unwrap()) != expected_size
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "invalid sparse bundle header or size",
+            ));
+        }
+        Ok(Self {
+            input,
+            remaining: expected_size,
+            block: Vec::new(),
+            offset: 0,
+        })
+    }
+}
+impl<R: std::io::Read> std::io::Read for SparseReader<R> {
+    fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::{Error, ErrorKind};
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        if self.offset == self.block.len() {
+            if self.remaining == 0 {
+                return Ok(0);
+            }
+            let n = self.remaining.min(1024 * 1024) as usize;
+            let mut tag = [0];
+            self.input.read_exact(&mut tag)?;
+            self.block.resize(n, 0);
+            match tag[0] {
+                0 => self.block.fill(0),
+                1 => self.input.read_exact(&mut self.block)?,
+                _ => {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "invalid sparse block tag",
+                    ))
+                }
+            }
+            self.remaining -= n as u64;
+            self.offset = 0;
+            if self.remaining == 0 {
+                let mut extra = [0];
+                if self.input.read(&mut extra)? != 0 {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "trailing sparse bundle data",
+                    ));
+                }
+            }
+        }
+        let n = dst.len().min(self.block.len() - self.offset);
+        dst[..n].copy_from_slice(&self.block[self.offset..self.offset + n]);
+        self.offset += n;
+        Ok(n)
+    }
+}
+
+// Read ahead from slow source media while the target is being written.
+// A bounded queue keeps memory use predictable on small IPCs.
+pub fn stream_digest<R: std::io::Read + Send>(
+    mut input: R,
+    size: u64,
+    mut consume: impl FnMut(&[u8], u64) -> Result<(), String>,
+) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    use std::sync::mpsc::sync_channel;
+    std::thread::scope(|scope| {
+        let (tx, rx) = sync_channel::<Vec<u8>>(2);
+        let reader = scope.spawn(move || -> Result<[u8; 32], String> {
+            let mut hash = Sha256::new();
+            let mut done = 0;
+            while done < size {
+                let mut block = vec![0; (size - done).min(8 * 1024 * 1024) as usize];
+                input
+                    .read_exact(&mut block)
+                    .map_err(|e| format!("source read at {done}: {e}"))?;
+                hash.update(&block);
+                done += block.len() as u64;
+                tx.send(block)
+                    .map_err(|_| "target writer stopped".to_string())?;
+            }
+            Ok(hash.finalize().into())
+        });
+        let result = (|| -> Result<(), String> {
+            let mut done = 0;
+            for block in &rx {
+                consume(&block, done)?;
+                done += block.len() as u64;
+            }
+            if done != size {
+                return Err(format!("source ended at {done} of {size} bytes"));
+            }
+            Ok(())
+        })();
+        drop(rx);
+        let digest = reader
+            .join()
+            .map_err(|_| "source reader terminated".to_string())?;
+        if let Err(e) = &digest {
+            if e.starts_with("source read") {
+                return Err(e.clone());
+            }
+        }
+        result?;
+        digest
+    })
+}
+
+// Hash an exact-length stream without rereading the source image.
+pub fn read_digest<R: std::io::Read>(
+    input: &mut R,
+    size: u64,
+    mut progress: impl FnMut(u64) -> Result<(), String>,
+) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 8 * 1024 * 1024];
+    let mut done = 0;
+    while done < size {
+        let n = (size - done).min(buf.len() as u64) as usize;
+        input
+            .read_exact(&mut buf[..n])
+            .map_err(|e| format!("read-back at {done}: {e}"))?;
+        hash.update(&buf[..n]);
+        done += n as u64;
+        progress(done)?;
+    }
+    Ok(hash.finalize().into())
 }
 
 pub fn run_id() -> String {

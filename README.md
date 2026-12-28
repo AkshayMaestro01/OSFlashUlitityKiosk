@@ -166,7 +166,7 @@ The Linux worker in `src/flash/linux.rs` consumes the existing validated plan. `
 
 The execution sequence is:
 
-1. Inspect the target and save an existing GPT backup when readable. Clear signatures and write the RAW image. Read back and compare all image bytes.
+1. Inspect the target and save an existing GPT backup when readable. Clear signatures and write the RAW image. Read back all target image bytes and compare their SHA-256 with the source stream digest.
 2. Relocate the secondary GPT to the target end and verify GPT. Save and verify raw EFI, MSR and source Recovery partitions on DATA.
 3. Preview and verify the planned table, then write it and verify the kernel partition geometry. The final order is EFI, MSR, Windows, Data, Recovery. Windows and Data are adjacent. Recovery is restored to partition 5 and compared with the backup. EFI and MSR are verified.
 4. Run NTFS checks and a resize dry run before expanding Windows. Create and label Data as NTFS or restore the configured NTFSCLONE backup and expand it. Verify filesystems and Windows files.
@@ -225,3 +225,46 @@ journalctl -b -1 -e
 Use the configured DATA path if it differs. Check for a live installer removal prompt on the physical display, busy mounts, remaining child processes and service shutdown timeouts. For a live installation, follow its verified vendor-supported shutdown prompt. Do not unplug a running root filesystem or force poweroff to bypass a hang. The previous-boot journal is available only if persistent journaling is enabled.
 
 For an approved shutdown acceptance test, finish a disposable installation, confirm the completed report, select Shutdown once, observe the physical display and wait for full poweroff before unplugging. If the request fails, inspect the journal and retry through the UI after resolving the cause. Do not request shutdown during a flash.
+
+
+## Flash performance and failed installations
+
+A failed run can leave the original four-partition image on the target. Seeing a 29 GB C volume does not establish that the five-partition plan was applied. Do not use an incomplete installation as production. Preserve the failed run's artifacts before retrying. A retry starts a new destructive installation and requires fresh validation and confirmation.
+
+On Ubuntu, inspect the latest run with read-only commands
+
+```bash
+sudo ls -lt /mnt/usb-data/Backups/FlashReports
+sudo lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL,PARTUUID,MOUNTPOINTS
+```
+
+Use the actual DATA mount and run ID below
+
+```bash
+RUN=/mnt/usb-data/Backups/FlashReports/REPLACE_WITH_RUN_ID
+sudo cat "$RUN/outcome.json"
+sudo tail -n 20 "$RUN/journal.jsonl"
+sudo journalctl -u os-flash-kiosk.service -b --no-pager
+```
+
+If the machine has rebooted, try `journalctl -b -1 -u os-flash-kiosk.service` if persistent logging is enabled. Send the outcome, last journal entries and lsblk output for diagnosis. Reports can contain serial numbers and local paths. The last started or failed stage identifies where execution stopped. No automatic repair or resume is performed.
+
+### Faster source and verification
+
+The write path now reads ahead from the source with a bounded queue and hashes the source once while writing. Verification reads the target once and compares SHA-256, avoiding the former second full RAW read from USB. Target writes and target verification still cover the entire image. Use a release build for hashing performance. No specific speedup is guaranteed.
+
+An optional zero-block bundle can reduce USB traffic when the image contains many all-zero 1 MiB blocks. The original RAW image remains required for GPT validation and is never modified. The bundle uses additional storage and may be nearly as large as the RAW image for nonzero data. Generate it once on a fast computer
+
+```powershell
+python tools/create_sparse_bundle.py "E:\path\windows-ipc-optimized.img"
+```
+
+This creates `windows-ipc-optimized.img.osfs` beside the RAW file without overwriting an existing bundle. Copy it alongside the original RAW on DATA. Compare the printed RAW SHA-256 with your independently trusted source hash, then manually set `image.sha256` in the existing manifest to that verified value. The script never edits the manifest.
+
+To opt in, add `Environment=OSFLASH_USE_SPARSE=1` under `[Service]` in a systemd override for `os-flash-kiosk.service`, reload systemd and restart the kiosk. Remove the override or set the value to 0 to use the regular RAW path. Sparse mode requires a manifest SHA-256 and reconstructs and verifies the entire bundle before any target writes. It checks the streamed digest again during writing. Bundle preflight adds a read of the smaller bundle. QUICK avoids the separate full RAW checksum pass; sparse preflight still verifies the bundle against the manifest. FULL also reads the original RAW for its checksum.
+
+The bundle omits zero blocks on USB only. It still writes reconstructed zeros to the target, preserving the exact RAW contents on a previously used disk. Measure the bundle size and stage durations to determine whether total time can be reduced by more than half on your IPC.
+
+### Partition discovery after GPT changes
+
+An IPC run stopped in RepairingGpt after GPT verification succeeded because a global `udevadm settle` timed out. The worker now waits up to 30 seconds for the selected target's expected partition numbers, parent and exact sector geometry after the kernel table reread. Unrelated udev activity no longer blocks the workflow. If the target partitions do not appear with the expected geometry, the worker still stops safely.
