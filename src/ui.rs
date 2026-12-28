@@ -470,9 +470,20 @@ fn render_state(
                             70,
                         );
                     }
-                    c.mono(&f.progress, 300, 425, WHITE, card_text_width());
-                    for (i, line) in f.stages.iter().take(5).enumerate() {
-                        c.mono(line, 300, 454 + i as i32 * 25, MUTED, card_text_width());
+                    let (stage_y, stage_count) = if f.busy {
+                        let progress = wrap_card_text(&f.progress, card_text_width(), 3);
+                        let count = progress.len().max(1);
+                        for (i, line) in progress.iter().enumerate() {
+                            c.mono(line, 300, 425 + i as i32 * 24, WHITE, card_text_width());
+                        }
+                        let y = 454 + (count as i32 - 1) * 24;
+                        (y, ((595 - y) / 25 + 1).clamp(0, 5) as usize)
+                    } else {
+                        c.mono(&f.progress, 300, 425, WHITE, card_text_width());
+                        (454, 5)
+                    };
+                    for (i, line) in f.stages.iter().take(stage_count).enumerate() {
+                        c.mono(line, 300, stage_y + i as i32 * 25, MUTED, card_text_width());
                     }
                     if f.busy && f.status == "PreflightValidation" {
                         c.rect(590.0, 620.0, 290.0, 42.0, 8.0, BLUE);
@@ -641,6 +652,15 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines.iter().all(|line| line.len() <= width));
         assert_eq!(lines.join(" "), warning);
+    }
+
+    #[test]
+    fn transfer_status_keeps_eta_visible() {
+        let status = "99.9% | 29787947008 / 29787947008 bytes | 123.4 MiB/s | ETA 1234s";
+        let lines = wrap_card_text(status, card_text_width(), 3);
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|line| line.len() <= card_text_width()));
+        assert_eq!(lines.join(" "), status);
     }
 
     #[test]
