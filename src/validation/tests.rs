@@ -95,6 +95,7 @@ fn passes_report() -> Report {
         timestamp: 0,
         os: "test".into(),
         source: String::new(),
+        image_directory: "Windows11IoTEnterpriseLTSC".into(),
         target: disk(),
         mode: Mode::Quick,
         controller: String::new(),
@@ -340,6 +341,7 @@ fn cancelled_worker_drops_stale_results() {
     assert!(m.running());
     assert!(!m.start(Request {
         image_root: PathBuf::new(),
+        image_directory: "Windows11IoTEnterpriseLTSC".into(),
         target: disk(),
         mode: Mode::Quick
     }));
@@ -527,6 +529,7 @@ fn cancelled_validation_cannot_pass_or_write_report() {
     let r = run(
         Request {
             image_root: f.0.clone(),
+            image_directory: "Windows11IoTEnterpriseLTSC".into(),
             target: disk(),
             mode: Mode::Quick,
         },

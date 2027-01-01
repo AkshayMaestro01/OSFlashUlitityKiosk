@@ -59,6 +59,7 @@ pub struct Report {
     pub timestamp: u64,
     pub os: String,
     pub source: String,
+    pub image_directory: String,
     pub target: Disk,
     pub mode: Mode,
     pub controller: String,
@@ -233,6 +234,7 @@ pub enum Update {
 }
 pub struct Request {
     pub image_root: std::path::PathBuf,
+    pub image_directory: String,
     pub target: Disk,
     pub mode: Mode,
 }
@@ -956,6 +958,7 @@ pub fn run(
             timestamp: now.as_secs(),
             os: String::new(),
             source: String::new(),
+            image_directory: request.image_directory.clone(),
             target: request.target.clone(),
             mode: request.mode,
             controller: String::new(),
@@ -1013,7 +1016,11 @@ pub fn run(
         },
     );
     s.report.boot = "UEFI required".into();
-    let image = image_catalog::load(&request.image_root);
+    let image = if request.image_directory == "Windows11IoTEnterpriseLTSC" {
+        image_catalog::load(&request.image_root)
+    } else {
+        image_catalog::load_named(&request.image_root, &request.image_directory)
+    };
     s.check(
         "tools",
         "Required utilities",
@@ -1495,7 +1502,62 @@ pub fn run(
         );
         s.report.plan = plan;
         if safe && mounted && !cancel.load(Ordering::Relaxed) {
-            safe_report_root = Some(image.root);
+            match crate::workspace::report_root(&image.root, r) {
+                Ok(root) => {
+                    if crate::workspace::readonly_boot() {
+                        let required = image
+                            .partitions
+                            .iter()
+                            .filter(|p| p.name != "Windows C")
+                            .try_fold(64 * 1024 * 1024u64, |sum, p| {
+                                p.end
+                                    .checked_sub(p.start)?
+                                    .checked_add(1)?
+                                    .checked_mul(512)?
+                                    .checked_add(sum)
+                            });
+                        s.check(
+                            "ram-workspace",
+                            "RAM workspace capacity",
+                            "Reporting",
+                            true,
+                            "system partition backups and reserve",
+                            || {
+                                let bytes = required.ok_or("workspace size overflow")?;
+                                crate::workspace::check_memory(bytes)?;
+                                let output = checked(
+                                    r,
+                                    "df",
+                                    &[
+                                        "-B1",
+                                        "--output=avail",
+                                        root.to_str().ok_or("invalid workspace path")?,
+                                    ],
+                                    30,
+                                )?;
+                                let available = output
+                                    .lines()
+                                    .last()
+                                    .and_then(|l| l.trim().parse::<u64>().ok())
+                                    .ok_or("invalid workspace capacity")?;
+                                if available < bytes {
+                                    return Err("insufficient tmpfs space for backups".into());
+                                }
+                                Ok(format!("{available} bytes available on tmpfs"))
+                            },
+                        );
+                    }
+                    safe_report_root = Some(root);
+                }
+                Err(error) => s.check(
+                    "workspace",
+                    "RAM workspace",
+                    "Reporting",
+                    true,
+                    "verified read-only boot media and writable RAM workspace",
+                    || Err(error),
+                ),
+            }
         }
     }
     s.report.complete = !cancel.load(Ordering::Relaxed);
@@ -1507,7 +1569,7 @@ pub fn run(
                 "Report storage",
                 "Reporting",
                 true,
-                "writable DATA report directory",
+                "writable report directory",
                 || Err(e),
             );
         }

@@ -85,11 +85,19 @@ pub fn data_dir() -> PathBuf {
 }
 
 pub fn load(root: &Path) -> Result<Image, String> {
+    load_named(root, "Windows11IoTEnterpriseLTSC")
+}
+
+pub fn load_named(root: &Path, name: &str) -> Result<Image, String> {
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
+        return Err("invalid image directory name".into());
+    }
     let root = root
         .canonicalize()
         .map_err(|e| format!("DATA directory: {e}"))?;
     let directory = root
-        .join("OSImages/Windows11IoTEnterpriseLTSC")
+        .join("OSImages")
+        .join(name)
         .canonicalize()
         .map_err(|e| format!("image directory: {e}"))?;
     if !directory.starts_with(&root) {
@@ -298,6 +306,20 @@ pub fn load(root: &Path) -> Result<Image, String> {
         drivers: strings(storage, "required_boot_drivers")?,
         controller_drivers,
     })
+}
+
+/// List complete, readable manifests only. Staging directories start with a dot.
+pub fn list(root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root.join("OSImages")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.') && load_named(root, name).is_ok())
+        .collect();
+    names.sort_by_key(|name| name.to_ascii_lowercase());
+    names
 }
 
 pub fn checked_file(image: &Image, name: &str, size: u64) -> Result<PathBuf, String> {

@@ -184,6 +184,11 @@ pub fn protected(
             .array()
             .and_then(|a| a.first())
             .ok_or("missing mount information")?;
+        // RAM filesystems have no physical disk to protect. This is needed
+        // for a read-only root overlay with a tmpfs upper layer.
+        if matches!(text(fs, "fstype").as_str(), "tmpfs" | "ramfs") {
+            return Ok(());
+        }
         let mm = text(fs, "maj:min");
         if let Some(device) = by_major(nodes, &mm) {
             let ancestry = ancestors(nodes, &device)?;

@@ -98,6 +98,7 @@ fn unconfirmed_and_failed_reports_never_authorize() {
         timestamp: 0,
         os: String::new(),
         source: String::new(),
+        image_directory: "Windows11IoTEnterpriseLTSC".into(),
         target: disk,
         mode: Mode::Quick,
         controller: String::new(),

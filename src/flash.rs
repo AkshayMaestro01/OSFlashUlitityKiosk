@@ -76,7 +76,10 @@ pub fn authorize(confirmed: bool, approved: &Report, fresh: &Report) -> Result<(
     if approved.target != fresh.target {
         return Err("target identity changed".into());
     }
-    if approved.source_stamp.is_none() || approved.source_stamp != fresh.source_stamp {
+    if approved.image_directory != fresh.image_directory
+        || approved.source_stamp.is_none()
+        || approved.source_stamp != fresh.source_stamp
+    {
         return Err("source identity changed or unavailable".into());
     }
     if approved.plan != fresh.plan || !fresh.plan.as_ref().is_some_and(|p| p.valid()) {

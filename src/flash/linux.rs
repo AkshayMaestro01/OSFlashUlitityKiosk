@@ -111,6 +111,7 @@ pub struct Linux {
     data_guid: String,
     journal: File,
     artifact: PathBuf,
+    workspace_root: PathBuf,
     id: String,
     validation_id: String,
     started: Instant,
@@ -141,6 +142,7 @@ impl Linux {
         let fresh = validation::run(
             Request {
                 image_root: root.clone(),
+                image_directory: approved.image_directory.clone(),
                 target: approved.target.clone(),
                 mode: approved.mode,
             },
@@ -149,7 +151,7 @@ impl Linux {
             &|_| {},
         );
         authorize(confirmed, approved, &fresh)?;
-        let image = image_catalog::load(&root)?;
+        let image = image_catalog::load_named(&root, &approved.image_directory)?;
         let mut tools = vec![
             "sgdisk",
             "blockdev",
@@ -270,7 +272,8 @@ impl Linux {
             .map(|s| s.trim().to_ascii_uppercase())
             .filter(|s| crate::partition_plan::valid_guid(s))
             .ok_or("source disk GUID unavailable")?;
-        let dir = safe_dir(&image.root, &["Backups", "FlashReports"])?;
+        let workspace_root = crate::workspace::report_root(&image.root, &runner)?;
+        let dir = safe_dir(&workspace_root, &["Backups", "FlashReports"])?;
         // Scratch includes raw system partitions plus room for metadata and reports.
         let required = image
             .partitions
@@ -284,6 +287,7 @@ impl Linux {
                     .checked_add(sum)
             })
             .ok_or("scratch size overflow")?;
+        crate::workspace::check_memory(required)?;
         let free = command(
             &runner,
             "df",
@@ -381,6 +385,7 @@ impl Linux {
             data_guid,
             journal,
             artifact,
+            workspace_root,
             id,
             validation_id: approved.id.clone(),
             started: Instant::now(),
@@ -400,6 +405,9 @@ impl Linux {
         &self.artifact
     }
     fn guard(&self) -> Result<(), String> {
+        if crate::workspace::report_root(&self.image.root, &self.runner)? != self.workspace_root {
+            return Err("report workspace changed".into());
+        }
         let meta = fs::metadata(&self.target.path).map_err(|e| e.to_string())?;
         if dev_id(&meta) != self.rdev
             || read_num(

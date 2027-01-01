@@ -221,8 +221,292 @@ fn card_text_width() -> usize {
     (930 - 300) * SCALE / glyph_width
 }
 
+#[cfg(target_os = "windows")]
 pub fn render() -> Vec<u32> {
     render_state(0, &[], None, false, 0, None)
+}
+
+#[cfg(target_os = "linux")]
+pub fn creation_menu(unavailable: bool) -> Vec<u32> {
+    let mut c = Canvas {
+        pixels: base_pixels().to_vec(),
+    };
+    if unavailable {
+        c.outline(300.0, 340.0, 600.0, 260.0, 16.0, 2.0, 0x396a98, CARD);
+        c.mono("Create OS Image", 350, 365, BLUE, 40);
+        c.mono(
+            "Physical capture is currently disabled.",
+            350,
+            415,
+            WHITE,
+            45,
+        );
+        c.mono(
+            "Disposable Linux NTFS integration tests",
+            350,
+            450,
+            MUTED,
+            45,
+        );
+        c.mono(
+            "and source validation are required first.",
+            350,
+            478,
+            MUTED,
+            45,
+        );
+        c.outline(219.0, 655.0, 48.0, 42.0, 8.0, 1.5, BLUE, CARD);
+        c.mono("<", 235, 664, WHITE, 1);
+    } else {
+        for (y, title, detail) in [
+            (
+                365.0,
+                "Flash OS Image",
+                "Deploy an existing image to a target disk",
+            ),
+            (
+                475.0,
+                "Create OS Image",
+                "Prepare an image from a Windows IPC",
+            ),
+        ] {
+            c.outline(350.0, y, 500.0, 90.0, 12.0, 2.0, BLUE, CARD);
+            c.mono(title, 380, y as i32 + 14, WHITE, 40);
+            c.mono(detail, 380, y as i32 + 45, MUTED, 42);
+        }
+    }
+    c.pixels
+}
+
+#[cfg(target_os = "linux")]
+pub fn creation_wizard(step: usize, w: &crate::creation_wizard::Wizard) -> Vec<u32> {
+    let mut c = Canvas {
+        pixels: base_pixels().to_vec(),
+    };
+    let titles = [
+        "Select Source Disk",
+        "Configure Image",
+        "Validate",
+        "Create and Verify",
+    ];
+    c.mono("Create OS Image", 300, 250, BLUE, 35);
+    for (i, title) in titles.iter().enumerate() {
+        let x = 300 + i as i32 * 155;
+        c.mono(title, x, 285, if step == i + 5 { WHITE } else { MUTED }, 18);
+    }
+    c.outline(300.0, 330.0, 600.0, 290.0, 14.0, 2.0, 0x396a98, CARD);
+    match step {
+        5 => {
+            c.mono("Select a source disk", 325, 345, BLUE, 45);
+            for (i, disk) in w.disks.iter().enumerate().skip(w.offset).take(5) {
+                let y = 380 + (i - w.offset) as i32 * 39;
+                if w.selected == Some(i) {
+                    c.rect(320.0, y as f32, 560.0, 37.0, 5.0, 0x205781);
+                }
+                c.mono(
+                    &format!(
+                        "{}  {}  {:.1} GiB",
+                        disk.path,
+                        disk.model,
+                        disk.bytes as f64 / 1073741824.0
+                    ),
+                    330,
+                    y + 8,
+                    WHITE,
+                    55,
+                );
+            }
+            if w.disks.is_empty() {
+                for (i, line) in w.lines.iter().take(4).enumerate() {
+                    c.mono(line, 325, 390 + i as i32 * 24, MUTED, 55);
+                }
+            }
+            if let Some(d) = w.selected.and_then(|i| w.disks.get(i)) {
+                c.mono(
+                    &format!("Serial: {}  WWN: {}", d.serial, d.wwn),
+                    325,
+                    590,
+                    MUTED,
+                    55,
+                );
+            }
+        }
+        6 => {
+            c.mono("Image Name", 325, 360, BLUE, 40);
+            c.outline(325.0, 395.0, 550.0, 45.0, 7.0, 1.5, BLUE, 0x081b33);
+            c.mono(&format!("{}|", w.name), 337, 407, WHITE, 43);
+            let filename = crate::image_creation::ImageName::parse(&w.name)
+                .map(|n| n.filename())
+                .unwrap_or_else(|_| "Enter a valid, unused name".into());
+            c.mono(&filename, 325, 460, MUTED, 55);
+            if let Some(d) = w.selected.and_then(|i| w.disks.get(i)) {
+                c.mono(
+                    &format!("Source: {}  {}", d.path, d.model),
+                    325,
+                    510,
+                    MUTED,
+                    55,
+                );
+                c.mono(
+                    &format!("Bus: {}  Sector: {}/{}", d.transport, d.logical, d.physical),
+                    325,
+                    536,
+                    MUTED,
+                    55,
+                );
+            }
+        }
+        7 | 8 => {
+            c.mono(
+                if step == 7 {
+                    "Read-only source inspection"
+                } else {
+                    "Review image creation"
+                },
+                325,
+                345,
+                BLUE,
+                50,
+            );
+            for (i, line) in w.lines.iter().skip(w.detail_offset).take(8).enumerate() {
+                c.mono(line, 325, 375 + i as i32 * 25, MUTED, 55);
+            }
+            if step == 8 {
+                c.mono(
+                    if w.is_fixture() {
+                        "Disposable virtual disk only."
+                    } else {
+                        "Physical capture disabled pending review."
+                    },
+                    325,
+                    585,
+                    WHITE,
+                    55,
+                );
+            }
+        }
+        9 => {
+            c.mono(
+                if w.completed {
+                    "OS Image Created Successfully"
+                } else if w.busy {
+                    "Creating and verifying image"
+                } else {
+                    "Creation stopped"
+                },
+                325,
+                345,
+                BLUE,
+                55,
+            );
+            for (i, line) in w.lines.iter().take(2).enumerate() {
+                c.mono(line, 325, 380 + i as i32 * 25, WHITE, 55);
+            }
+            let start = w.log.len().saturating_sub(4 + w.detail_offset);
+            for (i, line) in w.log.iter().skip(start).take(4).enumerate() {
+                c.mono(line, 325, 435 + i as i32 * 23, MUTED, 55);
+            }
+            if let Some(started) = w.started {
+                c.mono(&w.free_storage, 325, 525, MUTED, 55);
+                c.mono(&w.storage, 325, 549, MUTED, 55);
+                c.mono(
+                    &format!("Elapsed: {:.1}s", started.elapsed().as_secs_f64()),
+                    325,
+                    580,
+                    MUTED,
+                    40,
+                );
+            }
+        }
+        _ => {}
+    }
+    if step < 8 || (step == 8 && w.can_create()) || (step == 9 && w.busy) {
+        c.outline(645.0, 630.0, 235.0, 42.0, 8.0, 1.5, 0x396a98, CARD);
+        c.mono(
+            match step {
+                5 => "Configure Image",
+                6 => "Validate",
+                8 => "Create Test Image",
+                9 => "Cancel",
+                _ => "Review",
+            },
+            662,
+            639,
+            BLUE,
+            23,
+        );
+    }
+    c.outline(219.0, 655.0, 48.0, 42.0, 8.0, 1.5, BLUE, CARD);
+    c.mono("<", 235, 664, WHITE, 1);
+    c.pixels
+}
+
+#[cfg(target_os = "linux")]
+pub fn menu_back(pixels: Vec<u32>) -> Vec<u32> {
+    let mut c = Canvas { pixels };
+    c.outline(219.0, 655.0, 48.0, 42.0, 8.0, 1.5, BLUE, CARD);
+    c.mono("<", 235, 664, WHITE, 1);
+    c.pixels
+}
+
+#[cfg(target_os = "linux")]
+pub fn selected_image_caption(pixels: Vec<u32>, name: &str) -> Vec<u32> {
+    let mut c = Canvas { pixels };
+    c.rect(345.0, 390.0, 510.0, 32.0, 0.0, CARD);
+    c.mono(name, 350, 395, WHITE, 40);
+    c.pixels
+}
+
+#[cfg(target_os = "linux")]
+pub fn catalog_picker(
+    pixels: Vec<u32>,
+    names: &[String],
+    selected: usize,
+    expanded: bool,
+    offset: usize,
+) -> Vec<u32> {
+    let mut c = Canvas { pixels };
+    if names.len() <= 1
+        && names
+            .first()
+            .is_none_or(|n| n == "Windows11IoTEnterpriseLTSC")
+    {
+        return c.pixels;
+    }
+    c.rect(355.0, 480.0, 490.0, 55.0, 0.0, 0x102d50);
+    c.mono(
+        names
+            .get(selected)
+            .map(String::as_str)
+            .unwrap_or("No image selected"),
+        375,
+        495,
+        WHITE,
+        38,
+    );
+    c.outline(350.0, 560.0, 500.0, 44.0, 8.0, 1.5, 0x396a98, CARD);
+    c.mono("Choose image", 370, 570, BLUE, 30);
+    if expanded {
+        let count = names.len().saturating_sub(offset).min(6);
+        c.outline(
+            350.0,
+            610.0 - count as f32 * 38.0,
+            500.0,
+            count as f32 * 38.0,
+            6.0,
+            1.5,
+            0x396a98,
+            0x102b49,
+        );
+        for i in 0..count {
+            let y = 610.0 - count as f32 * 38.0 + i as f32 * 38.0;
+            if selected == offset + i {
+                c.rect(353.0, y + 1.0, 494.0, 36.0, 4.0, 0x205781);
+            }
+            c.mono(&names[offset + i], 365, y as i32 + 7, WHITE, 40);
+        }
+    }
+    c.pixels
 }
 
 pub struct FlashView {

@@ -283,3 +283,85 @@ Environment=OSFLASH_ALLOW_SCHEDULED_NTFS_CHECK=1
 Use `sudo systemctl edit os-flash-kiosk.service`, then `sudo systemctl daemon-reload` and restart the kiosk when no flash is active. The exception requires an exact scheduled-check diagnostic and a matching streamed RAW SHA-256. It performs read-only forced NTFS information and resize checks before the real resize. Other errors stop the installation. A matching hash establishes identity only, and these checks cannot replace Windows chkdsk or establish that the source was clean. Disable the override after the approved deployment. The utility never clears dirty flags or uses ntfsfix to bypass the check. Windows may run a consistency check on first boot after resizing.
 
 The exception does not resume an interrupted installation. Preserve any needed target data and reports before a new explicitly confirmed full flash. An NTFS label visible in lsblk after a failed run can be a stale signature; it does not prove Data provisioning completed.
+
+## Entire USB read-only boot mode
+
+The kiosk supports an opt-in mode for a write-protected boot device. Set
+`OSFLASH_READONLY_BOOT=1` in the kiosk service. The image and manifest remain
+on the read-only DATA mount. Validation reports, flash journals and raw system
+partition backups go to `/run/os-flash-work/Backups/` on tmpfs. The existing
+writable-media mode remains available when the variable is unset.
+
+The utility checks that DATA is mounted read-only, its backing disk and the
+root backing disks are read-only according to Linux, no swap is active, and
+the workspace is a root-owned writable tmpfs directory. It checks available
+RAM and tmpfs capacity for system-partition backups. It refuses to proceed
+when these checks fail. Linux's read-only flag cannot prove a physical switch
+is engaged. The OS boot configuration must also protect EFI and other mounts.
+
+### Prepare Ubuntu before locking the USB
+
+Make a backup of the bootable USB and perform these changes while it is still
+writable. Keep a recovery boot device available. Do not remount a running
+root filesystem or enable hardware protection during a flash.
+
+1. Install Ubuntu's overlayroot package with `sudo apt-get install overlayroot`.
+   In `/etc/overlayroot.conf`, enable `overlayroot="tmpfs:swap=0,recurse=0"`.
+   Inspect the installed file's comments for supported options, then rebuild
+   the initramfs with `sudo update-initramfs -u -k all`. This puts runtime
+   root changes in RAM. See https://packages.ubuntu.com/noble/overlayroot .
+2. In `/etc/fstab`, edit the existing EFI and DATA entries to use `ro` and
+   filesystem check pass 0. Keep their actual UUIDs and mount points. Keep
+   DATA's `nosuid,nodev,noexec` options. Disable swap in the boot configuration
+   and remove or comment out swap entries so no swap is active. Check for
+   separate writable mounts on the USB.
+3. Configure volatile journaling in
+   `/etc/systemd/journald.conf.d/volatile.conf` with
+   `[Journal]` followed by `Storage=volatile`. Other logging services must
+   also use RAM or remote storage. See
+   https://www.freedesktop.org/software/systemd/man/255/journald.conf.html .
+4. Run `sudo systemctl edit os-flash-kiosk.service` and add the following
+   under the editable section. Preserve any existing service settings.
+
+```ini
+[Service]
+Environment=OSFLASH_READONLY_BOOT=1
+RuntimeDirectory=os-flash-work
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+```
+
+5. Install the updated Linux binary, shut down cleanly, and enable the
+   pendrive's hardware write protection. Boot again. If the USB device does
+   not expose its protection through Linux's block read-only flag, this mode
+   will refuse to run. Do not bypass the check.
+
+### Verify before flashing
+
+```bash
+findmnt -o SOURCE,TARGET,FSTYPE,OPTIONS /
+findmnt -o SOURCE,TARGET,FSTYPE,OPTIONS /boot/efi
+findmnt -o SOURCE,TARGET,FSTYPE,OPTIONS /mnt/usb-data
+lsblk -o NAME,SIZE,TYPE,RO,MOUNTPOINTS
+swapon --show
+findmnt -T /run/os-flash-work
+free -h
+systemctl show os-flash-kiosk.service -p Environment
+```
+
+Expect an overlay root with a read-only base, read-only EFI and DATA, RO=1
+for the USB disk, no swap entries, and tmpfs for the workspace. Check the
+underlying root mount with `findmnt` if overlay details are unclear.
+Run validation first and inspect `/run/os-flash-work/Backups/ValidationReports`.
+Flash artifacts appear under `/run/os-flash-work/Backups/FlashReports`.
+
+RAM reports and backups disappear on reboot or poweroff. Copy needed reports
+to a separate machine over SSH before shutdown. Do not export them to the
+protected USB or the target being flashed. Hardware protection is the final
+barrier against writes by other operating-system services.
+## OS image creation
+
+The Linux kiosk includes a read-only source inspection wizard. A sparse
+NTFSCLONE capture and restore pipeline has been tested on disposable virtual
+disks. Physical capture remains disabled pending review.
+See [image creation architecture and test results](docs/image-creation.md).

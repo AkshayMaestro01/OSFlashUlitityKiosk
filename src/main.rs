@@ -8,6 +8,8 @@ mod chooser;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod command_runner;
+#[cfg(target_os = "linux")]
+mod creation_wizard;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod disk;
@@ -18,6 +20,9 @@ mod flash;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod image_catalog;
 #[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+mod image_creation;
+#[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod json;
 #[cfg(any(target_os = "linux", test))]
@@ -26,6 +31,9 @@ mod partition_plan;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod validation;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod workspace;
 
 #[cfg(target_os = "windows")]
 mod platform {
@@ -323,6 +331,13 @@ mod platform {
             -> *mut c_void;
         fn XPending(d: *mut Display) -> c_int;
         fn XNextEvent(d: *mut Display, event: *mut Event) -> c_int;
+        fn XLookupString(
+            event: *mut Event,
+            buffer: *mut c_char,
+            length: c_int,
+            keysym: *mut c_ulong,
+            compose: *mut c_void,
+        ) -> c_int;
         fn XGetGeometry(
             d: *mut Display,
             w: Window,
@@ -389,7 +404,7 @@ mod platform {
             let w = XCreateSimpleWindow(d, XRootWindow(d, screen), 0, 0, 1200, 760, 0, 0, 0x06162c);
             XSetWindowBackgroundPixmap(d, w, 0);
             XStoreName(d, w, c"OS Flash Utility".as_ptr());
-            XSelectInput(d, w, (1 << 2) | (1 << 6) | (1 << 15) | (1 << 17));
+            XSelectInput(d, w, (1 << 0) | (1 << 2) | (1 << 6) | (1 << 15) | (1 << 17));
             let hand = XCreateFontCursor(d, 60);
             let arrow = XCreateFontCursor(d, 68);
             XDefineCursor(d, w, arrow);
@@ -411,8 +426,13 @@ mod platform {
             );
             let gc = XCreateGC(d, w, 0, null_mut());
             use super::validation::{self, Manager, Mode, Update};
-            let mut design = super::ui::render();
-            let mut step = 0usize;
+            let mut design = super::ui::creation_menu(false);
+            let mut images = super::image_catalog::list(&super::image_catalog::data_dir());
+            let mut image_index = 0usize;
+            let mut image_expanded = false;
+            let mut image_offset = 0usize;
+            let mut step = 4usize;
+            let mut creation = super::creation_wizard::Wizard::new();
             let mut disks: Vec<(String, String)> = Vec::new();
             let mut identities: Vec<super::disk::Disk> = Vec::new();
             let mut target: Option<usize> = None;
@@ -444,6 +464,11 @@ mod platform {
                         mode,
                         scroll,
                     );
+                    if let Some(name) = images.get(image_index) {
+                        if name != "Windows11IoTEnterpriseLTSC" && !view.summary.is_empty() {
+                            view.summary[0] = format!("Image: {name}");
+                        }
+                    }
                     if step == 3 {
                         view.flash = flash_view.as_ref().map(|f| super::ui::FlashView {
                             confirmed: f.confirmed,
@@ -459,8 +484,38 @@ mod platform {
                     if step == 1 && !discovery_error.is_empty() {
                         view.progress = discovery_error.clone();
                     }
-                    design =
-                        super::ui::render_home(step, &disks, target, expanded, offset, Some(&view));
+                    design = if step >= 5 {
+                        super::ui::creation_wizard(step, &creation)
+                    } else if step == 4 {
+                        super::ui::creation_menu(false)
+                    } else {
+                        let frame = super::ui::render_home(
+                            step,
+                            &disks,
+                            target,
+                            expanded,
+                            offset,
+                            Some(&view),
+                        );
+                        if step == 0 {
+                            super::ui::menu_back(super::ui::catalog_picker(
+                                frame,
+                                &images,
+                                image_index,
+                                image_expanded,
+                                image_offset,
+                            ))
+                        } else if step == 1 {
+                            match images.get(image_index) {
+                                Some(name) if name != "Windows11IoTEnterpriseLTSC" => {
+                                    super::ui::selected_image_caption(frame, name)
+                                }
+                                _ => frame,
+                            }
+                        } else {
+                            frame
+                        }
+                    };
                     animate = $animated;
                     XClearArea(d, w, 0, 0, 0, 0, 1);
                 }};
@@ -468,6 +523,9 @@ mod platform {
             XMapWindow(d, w);
             loop {
                 let mut changed = false;
+                if (creation.poll() || creation.tick()) && step >= 5 {
+                    redraw!(false);
+                }
                 for update in manager.poll() {
                     match update {
                         Update::Check(c) => {
@@ -592,6 +650,23 @@ mod platform {
                 let mut event = Event { data: [0; 24] };
                 XNextEvent(d, &mut event);
                 match event.kind {
+                    2 if step == 6 => {
+                        let mut buffer = [0 as c_char; 32];
+                        let mut keysym = 0;
+                        let count = XLookupString(
+                            &mut event,
+                            buffer.as_mut_ptr(),
+                            32,
+                            &mut keysym,
+                            null_mut(),
+                        );
+                        let bytes: Vec<u8> = buffer[..count.clamp(0, 32) as usize]
+                            .iter()
+                            .map(|b| *b as u8)
+                            .collect();
+                        creation.edit(&bytes, keysym);
+                        redraw!(false);
+                    }
                     6 | 4 => {
                         let input = &*std::ptr::addr_of!(event).cast::<ButtonEvent>();
                         let (
@@ -620,12 +695,138 @@ mod platform {
                         }
                         let px = (input.x as f64 - (width as f64 - 1200.0 * scale) / 2.0) / scale;
                         let py = (input.y as f64 - (height as f64 - 760.0 * scale) / 2.0) / scale;
+                        if step >= 5 {
+                            let back = (step != 9 || !creation.busy)
+                                && (219.0..267.0).contains(&px)
+                                && (655.0..697.0).contains(&py);
+                            let next = (645.0..880.0).contains(&px)
+                                && (630.0..672.0).contains(&py)
+                                && match step {
+                                    5 => creation.selected.is_some() && !creation.busy,
+                                    6 => creation.valid_name(),
+                                    7 => !creation.busy,
+                                    8 => creation.can_create(),
+                                    9 => creation.busy,
+                                    _ => false,
+                                };
+                            let row = step == 5
+                                && (320.0..880.0).contains(&px)
+                                && (380.0..575.0).contains(&py);
+                            if event.kind == 6 {
+                                XDefineCursor(d, w, if back || next || row { hand } else { arrow });
+                                continue;
+                            }
+                            if input.button == 1 && back {
+                                if step == 9 || step == 5 {
+                                    creation.reset();
+                                    step = 4;
+                                } else {
+                                    if step == 7 {
+                                        creation.cancel_work();
+                                    }
+                                    step -= 1;
+                                }
+                                redraw!(true);
+                            } else if input.button == 1 && next {
+                                if step == 8 {
+                                    creation.start_capture();
+                                    step = 9;
+                                } else if step == 9 {
+                                    creation.cancel_capture();
+                                } else {
+                                    step += 1;
+                                }
+                                if step == 7 {
+                                    creation.validate();
+                                }
+                                redraw!(true);
+                            } else if input.button == 1 && row {
+                                let i = creation.offset + ((py - 380.0) / 39.0) as usize;
+                                if i < creation.disks.len() {
+                                    creation.selected = Some(i);
+                                    redraw!(false);
+                                }
+                            } else if step == 5 && (input.button == 4 || input.button == 5) {
+                                creation.offset = if input.button == 4 {
+                                    creation.offset.saturating_sub(1)
+                                } else {
+                                    (creation.offset + 1)
+                                        .min(creation.disks.len().saturating_sub(5))
+                                };
+                                redraw!(false);
+                            } else if step >= 7 && (input.button == 4 || input.button == 5) {
+                                let limit = if step == 9 {
+                                    creation.log.len().saturating_sub(4)
+                                } else {
+                                    creation.lines.len().saturating_sub(8)
+                                };
+                                creation.detail_offset = if input.button == 4 && step == 9 {
+                                    (creation.detail_offset + 1).min(limit)
+                                } else if (input.button == 5 && step == 9) || input.button == 4 {
+                                    creation.detail_offset.saturating_sub(1)
+                                } else {
+                                    (creation.detail_offset + 1).min(limit)
+                                };
+                                redraw!(false);
+                            }
+                            continue;
+                        }
+                        if step >= 4 || step == 0 {
+                            let flash_menu = step == 4
+                                && (350.0..850.0).contains(&px)
+                                && (365.0..455.0).contains(&py);
+                            let create_menu = step == 4
+                                && (350.0..850.0).contains(&px)
+                                && (475.0..565.0).contains(&py);
+                            let menu_return = (step == 0 || step == 5)
+                                && (219.0..267.0).contains(&px)
+                                && (655.0..697.0).contains(&py);
+                            if event.kind == 6 && step >= 4 {
+                                XDefineCursor(
+                                    d,
+                                    w,
+                                    if flash_menu || create_menu || menu_return {
+                                        hand
+                                    } else {
+                                        arrow
+                                    },
+                                );
+                                continue;
+                            }
+                            if input.button == 1 && (flash_menu || create_menu || menu_return) {
+                                step = if flash_menu {
+                                    0
+                                } else if create_menu {
+                                    creation.discover();
+                                    5
+                                } else {
+                                    4
+                                };
+                                redraw!(true);
+                                continue;
+                            }
+                            if step >= 4 {
+                                continue;
+                            }
+                        }
                         let back = step > 0
                             && (step != 3
                                 || flash_view.as_ref().is_some_and(|v| !v.busy && !v.completed))
                             && (219.0..267.0).contains(&px)
                             && (655.0..697.0).contains(&py);
+                        let image_picker = step == 0
+                            && !images.is_empty()
+                            && (images.len() > 1 || images[0] != "Windows11IoTEnterpriseLTSC")
+                            && (350.0..850.0).contains(&px)
+                            && (560.0..604.0).contains(&py);
+                        let image_count = images.len().saturating_sub(image_offset).min(6);
+                        let image_top = 610.0 - image_count as f64 * 38.0;
+                        let image_option = step == 0
+                            && image_expanded
+                            && (350.0..850.0).contains(&px)
+                            && (image_top..610.0).contains(&py);
                         let card = step == 0
+                            && !image_expanded
                             && (350.0..850.0).contains(&px)
                             && (400.0..550.0).contains(&py);
                         let dropdown = step == 1
@@ -680,6 +881,11 @@ mod platform {
                             && py < 510.0 + count as f64 * 38.0;
                         if event.kind == 6 {
                             let active = back
+                                || (step == 0
+                                    && (219.0..267.0).contains(&px)
+                                    && (655.0..697.0).contains(&py))
+                                || image_picker
+                                || image_option
                                 || card
                                 || dropdown
                                 || select
@@ -697,8 +903,34 @@ mod platform {
                             }
                             continue;
                         }
-                        let before = (step, target, expanded, offset, scroll, mode == Mode::Full);
-                        if input.button == 1 && cancel_preflight {
+                        let before = (
+                            step,
+                            target,
+                            expanded,
+                            offset,
+                            scroll,
+                            mode == Mode::Full,
+                            image_index,
+                            image_expanded,
+                            image_offset,
+                        );
+                        if input.button == 1 && image_option {
+                            image_index = image_offset + ((py - image_top) / 38.0) as usize;
+                            image_expanded = false;
+                        } else if input.button == 1 && image_picker {
+                            image_expanded = !image_expanded;
+                            image_offset = 0;
+                        } else if step == 0
+                            && image_expanded
+                            && (input.button == 4 || input.button == 5)
+                        {
+                            if input.button == 4 {
+                                image_offset = image_offset.saturating_sub(1);
+                            } else {
+                                image_offset =
+                                    (image_offset + 1).min(images.len().saturating_sub(6));
+                            }
+                        } else if input.button == 1 && cancel_preflight {
                             if flasher.cancel_preflight() {
                                 if let Some(v) = flash_view.as_mut() {
                                     v.status = "Cancelling preflight".into();
@@ -747,6 +979,13 @@ mod platform {
                             }
                             step -= 1;
                             expanded = false;
+                            if step == 0 {
+                                images =
+                                    super::image_catalog::list(&super::image_catalog::data_dir());
+                                image_index = 0;
+                                image_expanded = false;
+                                image_offset = 0;
+                            }
                         } else if input.button == 1 && card {
                             manager.invalidate();
                             checks.clear();
@@ -793,6 +1032,10 @@ mod platform {
                             if let Some(disk) = target.and_then(|i| identities.get(i)).cloned() {
                                 if manager.start(validation::Request {
                                     image_root: super::image_catalog::data_dir(),
+                                    image_directory: images
+                                        .get(image_index)
+                                        .cloned()
+                                        .unwrap_or_else(|| "Windows11IoTEnterpriseLTSC".into()),
                                     target: disk,
                                     mode,
                                 }) {
@@ -837,7 +1080,18 @@ mod platform {
                                     .min(checks.len().saturating_mul(3).saturating_add(10));
                             }
                         }
-                        if before != (step, target, expanded, offset, scroll, mode == Mode::Full)
+                        if before
+                            != (
+                                step,
+                                target,
+                                expanded,
+                                offset,
+                                scroll,
+                                mode == Mode::Full,
+                                image_index,
+                                image_expanded,
+                                image_offset,
+                            )
                             || (input.button == 1 && validate)
                         {
                             redraw!(true);
