@@ -223,7 +223,7 @@ fn card_text_width() -> usize {
 
 #[cfg(target_os = "windows")]
 pub fn render() -> Vec<u32> {
-    render_state(0, &[], None, false, 0, None)
+    render_state(0, &[], None, false, 0, None, "No image selected")
 }
 
 #[cfg(target_os = "linux")]
@@ -446,14 +446,6 @@ pub fn menu_back(pixels: Vec<u32>) -> Vec<u32> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn selected_image_caption(pixels: Vec<u32>, name: &str) -> Vec<u32> {
-    let mut c = Canvas { pixels };
-    c.rect(345.0, 390.0, 510.0, 32.0, 0.0, CARD);
-    c.mono(name, 350, 395, WHITE, 40);
-    c.pixels
-}
-
-#[cfg(target_os = "linux")]
 pub fn catalog_picker(
     pixels: Vec<u32>,
     names: &[String],
@@ -462,11 +454,7 @@ pub fn catalog_picker(
     offset: usize,
 ) -> Vec<u32> {
     let mut c = Canvas { pixels };
-    if names.len() <= 1
-        && names
-            .first()
-            .is_none_or(|n| n == "Windows11IoTEnterpriseLTSC")
-    {
+    if names.len() <= 1 {
         return c.pixels;
     }
     c.rect(355.0, 480.0, 490.0, 55.0, 0.0, 0x102d50);
@@ -535,8 +523,11 @@ pub fn render_home(
     expanded: bool,
     offset: usize,
     validation: Option<&ValidationView>,
+    image_name: &str,
 ) -> Vec<u32> {
-    render_state(step, disks, selected, expanded, offset, validation)
+    render_state(
+        step, disks, selected, expanded, offset, validation, image_name,
+    )
 }
 
 fn render_state(
@@ -546,6 +537,7 @@ fn render_state(
     expanded: bool,
     offset: usize,
     validation: Option<&ValidationView>,
+    image_name: &str,
 ) -> Vec<u32> {
     let mut c = Canvas {
         pixels: base_pixels().to_vec(),
@@ -564,7 +556,8 @@ fn render_state(
             for (x, y) in [(579., 421.), (602., 421.), (579., 444.), (602., 444.)] {
                 c.rect(x, y, 19.0, 19.0, 2.0, BLUE);
             }
-            c.text(include_bytes!("../assets/iot.alpha"), 600, 487, WHITE, true);
+            let count = image_name.bytes().take(42).count() as i32;
+            c.mono(image_name, 600 - count * 11 / 2, 487, WHITE, 42);
         }
         1 => {
             c.text(
@@ -574,13 +567,7 @@ fn render_state(
                 MUTED,
                 false,
             );
-            c.text(
-                include_bytes!("../assets/iot.alpha"),
-                350,
-                394,
-                WHITE,
-                false,
-            );
+            c.mono(image_name, 350, 394, WHITE, 44);
             c.text(
                 include_bytes!("../assets/disklabel.alpha"),
                 350,

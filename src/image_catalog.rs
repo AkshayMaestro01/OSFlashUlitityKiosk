@@ -322,6 +322,18 @@ pub fn list(root: &Path) -> Vec<String> {
     names
 }
 
+/// Display the RAW image filename without its extension. Keep directory names
+/// separate because they identify the manifest used for validation.
+pub fn display_name(root: &Path, directory: &str) -> Result<String, String> {
+    let image = load_named(root, directory)?;
+    Path::new(&image.raw)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "invalid image filename".into())
+}
+
 pub fn checked_file(image: &Image, name: &str, size: u64) -> Result<PathBuf, String> {
     let path = image
         .directory

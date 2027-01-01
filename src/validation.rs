@@ -248,7 +248,7 @@ pub fn view(
     scroll: usize,
 ) -> crate::ui::ValidationView {
     let mut summary = vec![
-        "OS: Windows 11 IoT Enterprise LTSC".into(),
+        "Image: unavailable".into(),
         disk.map(|d| {
             format!(
                 "Target: {} | {:.1} GiB | {}",

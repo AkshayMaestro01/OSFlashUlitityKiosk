@@ -428,6 +428,17 @@ mod platform {
             use super::validation::{self, Manager, Mode, Update};
             let mut design = super::ui::creation_menu(false);
             let mut images = super::image_catalog::list(&super::image_catalog::data_dir());
+            let image_names = |directories: &[String]| -> Vec<String> {
+                let root = super::image_catalog::data_dir();
+                directories
+                    .iter()
+                    .map(|dir| {
+                        super::image_catalog::display_name(&root, dir)
+                            .unwrap_or_else(|_| "Image unavailable".into())
+                    })
+                    .collect()
+            };
+            let mut display_names = image_names(&images);
             let mut image_index = 0usize;
             let mut image_expanded = false;
             let mut image_offset = 0usize;
@@ -464,10 +475,12 @@ mod platform {
                         mode,
                         scroll,
                     );
-                    if let Some(name) = images.get(image_index) {
-                        if name != "Windows11IoTEnterpriseLTSC" && !view.summary.is_empty() {
-                            view.summary[0] = format!("Image: {name}");
-                        }
+                    let image_name = display_names
+                        .get(image_index)
+                        .map(String::as_str)
+                        .unwrap_or("No image selected");
+                    if !view.summary.is_empty() {
+                        view.summary[0] = format!("Image: {image_name}");
                     }
                     if step == 3 {
                         view.flash = flash_view.as_ref().map(|f| super::ui::FlashView {
@@ -496,22 +509,16 @@ mod platform {
                             expanded,
                             offset,
                             Some(&view),
+                            image_name,
                         );
                         if step == 0 {
                             super::ui::menu_back(super::ui::catalog_picker(
                                 frame,
-                                &images,
+                                &display_names,
                                 image_index,
                                 image_expanded,
                                 image_offset,
                             ))
-                        } else if step == 1 {
-                            match images.get(image_index) {
-                                Some(name) if name != "Windows11IoTEnterpriseLTSC" => {
-                                    super::ui::selected_image_caption(frame, name)
-                                }
-                                _ => frame,
-                            }
                         } else {
                             frame
                         }
@@ -594,7 +601,7 @@ mod platform {
                                     if let Some(r) = report.as_ref() {
                                         if let Some(plan) = r.plan.as_ref() {
                                             v.stages = vec![
-                                                r.os.clone(),
+                                                display_names.get(image_index).cloned().unwrap_or_else(|| "Image unavailable".into()),
                                                 format!("Target: {} {}", r.target.path, r.target.model),
                                                 format!("Windows C {:.2} GiB | Data D {:.2} GiB", plan.planned_windows_bytes as f64 / 1073741824.0, plan.planned_data_bytes as f64 / 1073741824.0),
                                                 format!("Recovery: partition 5 | {}", plan.data_mode.name()),
@@ -816,7 +823,7 @@ mod platform {
                             && (655.0..697.0).contains(&py);
                         let image_picker = step == 0
                             && !images.is_empty()
-                            && (images.len() > 1 || images[0] != "Windows11IoTEnterpriseLTSC")
+                            && images.len() > 1
                             && (350.0..850.0).contains(&px)
                             && (560.0..604.0).contains(&py);
                         let image_count = images.len().saturating_sub(image_offset).min(6);
@@ -982,6 +989,7 @@ mod platform {
                             if step == 0 {
                                 images =
                                     super::image_catalog::list(&super::image_catalog::data_dir());
+                                display_names = image_names(&images);
                                 image_index = 0;
                                 image_expanded = false;
                                 image_offset = 0;
@@ -1054,7 +1062,7 @@ mod platform {
                                 status:flash::Stage::AwaitingConfirmation.name().into(),
                                 detail:"WARNING: All existing partitions and data on the selected target disk will be permanently overwritten.".into(),
                                 progress:format!("{} | {} | {} bytes | {}",r.target.path,r.target.model,r.target.bytes,plan.selected_profile),
-                                stages:vec![format!("{} | {}",r.os,plan.data_mode.name()),
+                                stages:vec![format!("{} | {}",display_names.get(image_index).map(String::as_str).unwrap_or("Image unavailable"),plan.data_mode.name()),
                                     format!("Serial/RAID: {} | {} | {}",r.target.serial,r.target.raid_uuid,r.target.kind),
                                     format!("RAID: {}",r.raid),
                                     "EFI | MSR | Windows C | Data D | Recovery".into(),
