@@ -332,8 +332,10 @@ pub(super) fn fat_used(file: &mut File, offset: u64, bytes: u64) -> Result<u64, 
         .and_then(|_| file.read_exact(&mut table))
         .map_err(|e| e.to_string())?;
     let free = table[8..]
-        .chunks_exact(4)
-        .filter(|b| u32::from_le_bytes((*b).try_into().unwrap()) & 0x0fffffff == 0)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|b| u32::from_le_bytes(**b) & 0x0fffffff == 0)
         .count() as u64;
     sectors
         .checked_mul(sector)

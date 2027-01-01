@@ -169,11 +169,11 @@ impl Gpt {
             return Err("Primary and backup GPT disagree".into());
         }
         let mut entries = Vec::new();
-        for chunk in table.chunks_exact(ENTRY_SIZE) {
+        for chunk in table.as_chunks::<ENTRY_SIZE>().0 {
             if chunk[..16].iter().all(|b| *b == 0) {
                 continue;
             }
-            let e = Entry(chunk.try_into().unwrap());
+            let e = Entry(*chunk);
             if e.start() < u64_at(&primary, 40)
                 || e.end() > u64_at(&primary, 48)
                 || e.end() < e.start()
