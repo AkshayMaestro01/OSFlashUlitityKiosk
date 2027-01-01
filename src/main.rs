@@ -740,6 +740,8 @@ mod platform {
                                     step = 9;
                                 } else if step == 9 {
                                     creation.cancel_capture();
+                                } else if step == 7 && !creation.validation_passed() {
+                                    creation.validate();
                                 } else {
                                     step += 1;
                                 }
@@ -763,9 +765,13 @@ mod platform {
                                 redraw!(false);
                             } else if step >= 7 && (input.button == 4 || input.button == 5) {
                                 let limit = if step == 9 {
-                                    creation.log.len().saturating_sub(4)
+                                    super::ui::creation_detail_lines(&creation.log)
+                                        .len()
+                                        .saturating_sub(4)
                                 } else {
-                                    creation.lines.len().saturating_sub(8)
+                                    super::ui::creation_detail_lines(&creation.lines)
+                                        .len()
+                                        .saturating_sub(8)
                                 };
                                 creation.detail_offset = if input.button == 4 && step == 9 {
                                     (creation.detail_offset + 1).min(limit)

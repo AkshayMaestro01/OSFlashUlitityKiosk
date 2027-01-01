@@ -1,4 +1,4 @@
-//! Read-only source inspection. Physical capture remains disabled.
+//! Read-only source inspection and private-workspace image creation.
 use crate::{
     command_runner::{checked, SystemRunner},
     disk::{self, Disk},
@@ -192,7 +192,10 @@ impl Wizard {
         });
     }
     pub fn can_create(&self) -> bool {
-        self.fixture.is_some() && self.validated && !self.busy && self.valid_name()
+        self.validated && !self.busy && self.valid_name()
+    }
+    pub fn validation_passed(&self) -> bool {
+        self.validated
     }
     pub fn is_fixture(&self) -> bool {
         self.fixture.is_some()
@@ -201,9 +204,8 @@ impl Wizard {
         if !self.can_create() {
             return;
         }
-        let Some(base) = self.fixture.clone() else {
-            return;
-        };
+        let fixture = self.fixture.clone();
+        let selected = self.selected.and_then(|i| self.disks.get(i)).cloned();
         let Ok(name) = ImageName::parse(&self.name) else {
             return;
         };
@@ -215,13 +217,22 @@ impl Wizard {
         self.log.clear();
         self.storage.clear();
         self.free_storage.clear();
-        self.lines = vec!["Starting disposable capture...".into()];
+        self.lines = vec!["Starting read-only source capture...".into()];
         let tx = self.tx.clone();
         let cancel = self.cancel.clone();
         thread::spawn(move || {
-            let result = crate::image_creation::capture_disposable(&base, name, cancel, &mut |s| {
+            let mut progress = |s: &str| {
                 let _ = tx.send(Update::Progress(s.into()));
-            });
+            };
+            let result = if let Some(base) = fixture {
+                crate::image_creation::capture_disposable(&base, name, cancel, &mut progress)
+            } else if let Some(disk) = selected {
+                inspect(&disk, cancel.clone(), &progress).and_then(|_| {
+                    crate::image_creation::capture_physical(&disk, name, cancel, &mut progress)
+                })
+            } else {
+                Err("No source disk selected".into())
+            };
             let _ = tx.send(Update::Captured(result));
         });
     }
@@ -368,7 +379,9 @@ fn inspect(
         3600,
     )?;
     let data_bound = data.as_ref().map_or(Ok(0), |d| {
-        d.0.checked_mul(2)
+        // NTFSCLONE stores allocated clusters plus sparse-run metadata.
+        // Allow 3.125% overhead and a fixed reserve for the image header.
+        d.0.checked_add(d.0 / 32)
             .and_then(|n| n.checked_add(16 * 1048576))
             .ok_or("Data bound overflow")
     })?;
@@ -389,9 +402,6 @@ fn inspect(
     };
     let plan = crate::image_creation::plan(&input)?;
     progress("Checking destination and temporary storage...");
-    if crate::workspace::readonly_boot() {
-        return Err("Read-only boot mode cannot publish images to DATA.".into());
-    }
     if checked(&runner, "id", &["-u"], 30)?.trim() != "0" {
         return Err("Root privileges required".into());
     }
@@ -433,6 +443,7 @@ fn inspect(
         .unwrap_or_else(|| std::path::PathBuf::from("/var/tmp"))
         .canonicalize()
         .map_err(|e| e.to_string())?;
+    crate::workspace::check_capture_backing(&runner, &nodes, &data_root, &temp)?;
     let temp_path = temp.to_str().ok_or("Invalid temporary path")?;
     let temp_fs = checked(
         &runner,
@@ -508,7 +519,17 @@ fn inspect(
         ));
     }
     lines.push("Read-only inspection completed.".into());
-    lines.push("Physical capture remains disabled pending review.".into());
+    if parts.len() != 5 {
+        return Err(
+            "Physical capture requires EFI, MSR, Windows, Data and Recovery partitions.".into(),
+        );
+    }
+    if std::env::var_os("OSFLASH_STORAGE_POLICY").is_none() {
+        return Err(
+            "Set OSFLASH_STORAGE_POLICY to an operator-approved storage policy JSON file.".into(),
+        );
+    }
+    lines.push("Ready to create an image from the read-only source.".into());
     Ok(lines)
 }
 
@@ -521,7 +542,16 @@ fn ntfs_info(
     if !node.fs.eq_ignore_ascii_case("ntfs") {
         return Err("Expected NTFS filesystem".into());
     }
-    let info = checked(r, "ntfsinfo", &["-m", &node.disk.path], 60)?;
+    let info = checked(r, "ntfsinfo", &["-m", &node.disk.path], 60).map_err(|e| {
+        if e.to_ascii_lowercase().contains("scheduled for check") {
+            format!(
+                "{}: Windows has scheduled an NTFS check. Boot Windows, run chkdsk on this volume, allow it to finish, then fully shut down and retry.",
+                node.disk.path
+            )
+        } else {
+            e
+        }
+    })?;
     let flags = info
         .lines()
         .find_map(|s| s.trim().strip_prefix("Volume Flags:"))

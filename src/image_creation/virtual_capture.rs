@@ -1,5 +1,5 @@
-//! Linux integration pipeline restricted to disposable regular-file fixtures.
-//! Physical capture is deliberately unavailable.
+//! Linux capture pipeline. Source devices are opened read-only; all modifications
+//! happen on private workspace files.
 use super::{
     assemble::{self, BASIC, EFI, MSR, RECOVERY},
     gpt::Gpt,
@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -442,6 +442,95 @@ pub fn preview(base: &Path, cancel: Arc<AtomicBool>) -> Result<Vec<String>, Stri
     ])
 }
 
+struct PhysicalSource {
+    disk: crate::disk::Disk,
+    partitions: Vec<String>,
+    starts: Vec<u64>,
+    storage_json: String,
+}
+
+pub fn capture_physical(
+    selected: &crate::disk::Disk,
+    name: ImageName,
+    cancel: Arc<AtomicBool>,
+    progress: &mut dyn FnMut(&str),
+) -> Result<PathBuf, String> {
+    use crate::{command_runner::checked, disk, validation};
+    let runner = SystemRunner {
+        cancelled: cancel.clone(),
+    };
+    let nodes = disk::topology(&runner)?;
+    let source = disk::verify_identity(&runner, &nodes, selected)?;
+    if !validation::discover()?.iter().any(|d| d == &source) {
+        return Err("Source is no longer eligible".into());
+    }
+    disk::active_use(&runner, &nodes, &source)?;
+    let mut partitions = Vec::new();
+    for node in nodes
+        .values()
+        .filter(|n| n.parents.contains(&source.path) && n.disk.kind == "part")
+    {
+        let start = checked(
+            &runner,
+            "lsblk",
+            &["--noheadings", "--output", "START", &node.disk.path],
+            30,
+        )?
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| "Invalid partition start")?;
+        partitions.push((start, node.disk.path.clone()));
+    }
+    partitions.sort_by_key(|p| p.0);
+    if partitions.len() != 5 {
+        return Err(
+            "Physical capture currently requires EFI, MSR, Windows, Data and Recovery partitions"
+                .into(),
+        );
+    }
+    let data = crate::image_catalog::data_dir()
+        .canonicalize()
+        .map_err(|e| format!("DATA: {e}"))?;
+    let work = std::env::var_os("OSFLASH_WORK_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/tmp"))
+        .canonicalize()
+        .map_err(|e| format!("Workspace: {e}"))?;
+    crate::workspace::check_capture_backing(&runner, &nodes, &data, &work)?;
+    let policy_path = std::env::var_os("OSFLASH_STORAGE_POLICY")
+        .ok_or("Set OSFLASH_STORAGE_POLICY to an operator-approved storage policy JSON file")?;
+    let storage_json =
+        fs::read_to_string(policy_path).map_err(|e| format!("Storage policy: {e}"))?;
+    let policy = crate::json::parse(&storage_json)?;
+    if policy.get("supported").array().is_none_or(|a| a.is_empty())
+        || policy.get("approved_pci_ids").array().is_none()
+        || policy.get("required_boot_drivers").array().is_none()
+        || policy.get("blocked_pci_ids").array().is_none()
+        || !matches!(
+            policy.get("controller_drivers"),
+            crate::json::Value::Object(_)
+        )
+    {
+        return Err("Invalid approved storage policy".into());
+    }
+    let starts = partitions.iter().map(|p| p.0).collect();
+    let physical = PhysicalSource {
+        disk: source,
+        partitions: partitions.into_iter().map(|p| p.1).collect(),
+        starts,
+        storage_json,
+    };
+    capture_inner(
+        &data,
+        Some(physical),
+        work,
+        data.clone(),
+        name,
+        cancel,
+        progress,
+    )
+}
+
 pub fn capture(
     base: &Path,
     name: ImageName,
@@ -449,7 +538,43 @@ pub fn capture(
     progress: &mut dyn FnMut(&str),
 ) -> Result<PathBuf, String> {
     let base = fixture_root(base)?;
-    let source = base.join("source.img");
+    let fs_type = {
+        let runner = SystemRunner {
+            cancelled: cancel.clone(),
+        };
+        crate::command_runner::checked(
+            &runner,
+            "findmnt",
+            &["-n", "-T", path(&base)?, "-o", "FSTYPE"],
+            30,
+        )?
+    };
+    if fs_type.trim() != "ext4" {
+        return Err("Native ext4 workspace required".into());
+    }
+    capture_inner(
+        &base,
+        None,
+        base.clone(),
+        base.join("output"),
+        name,
+        cancel,
+        progress,
+    )
+}
+
+fn capture_inner(
+    base: &Path,
+    physical: Option<PhysicalSource>,
+    workspace: PathBuf,
+    output: PathBuf,
+    name: ImageName,
+    cancel: Arc<AtomicBool>,
+    progress: &mut dyn FnMut(&str),
+) -> Result<PathBuf, String> {
+    let source = physical
+        .as_ref()
+        .map_or_else(|| base.join("source.img"), |p| PathBuf::from(&p.disk.path));
     let tools = Tools {
         runner: SystemRunner {
             cancelled: cancel.clone(),
@@ -457,27 +582,57 @@ pub fn capture(
         cancel: &cancel,
         log: Mutex::new(Vec::new()),
     };
-    let fs_type = tools.args("findmnt", &["-n", "-T", path(&base)?, "-o", "FSTYPE"])?;
-    if fs_type.trim() != "ext4" {
-        return Err("Native ext4 workspace required".into());
-    }
     let mut disk = File::open(&source).map_err(|e| e.to_string())?;
-    let capacity = disk.metadata().map_err(|e| e.to_string())?.len();
+    let capacity = physical.as_ref().map_or_else(
+        || disk.metadata().map(|m| m.len()).map_err(|e| e.to_string()),
+        |p| Ok(p.disk.bytes),
+    )?;
+    if physical.is_some()
+        && !disk
+            .metadata()
+            .map_err(|e| e.to_string())?
+            .file_type()
+            .is_block_device()
+    {
+        return Err("Physical source is not a block device".into());
+    }
     let gpt = Gpt::read(&mut disk, capacity)?;
     let types: Vec<_> = gpt.entries.iter().map(|e| e.type_bytes()).collect();
     if types != [EFI, MSR, BASIC, BASIC, RECOVERY] {
         return Err("Unsupported fixture GPT layout".into());
     }
     let entries = &gpt.entries;
+    if let Some(p) = &physical {
+        if entries.iter().map(|e| e.start()).collect::<Vec<_>>() != p.starts {
+            return Err("Physical partition topology does not match GPT".into());
+        }
+    }
     let sizes = entries
         .iter()
         .map(|e| e.size())
         .collect::<Result<Vec<_>, _>>()?;
     progress("Analyzing read-only source");
     let efi = fat_used(&mut disk, entries[0].start() * 512, sizes[0])?;
-    let windows = tools.loop_readonly(&source, entries[2].start(), sizes[2])?;
-    let data = tools.loop_readonly(&source, entries[3].start(), sizes[3])?;
-    let recovery = tools.loop_readonly(&source, entries[4].start(), sizes[4])?;
+    let open_partition = |i: usize| -> Result<Loop, String> {
+        if let Some(p) = &physical {
+            let device = p.partitions[i].clone();
+            let file = File::open(&device).map_err(|e| e.to_string())?;
+            if !file
+                .metadata()
+                .map_err(|e| e.to_string())?
+                .file_type()
+                .is_block_device()
+            {
+                return Err("Source partition is not a block device".into());
+            }
+            Ok(Loop(device, file))
+        } else {
+            tools.loop_readonly(&source, entries[i].start(), sizes[i])
+        }
+    };
+    let windows = open_partition(2)?;
+    let data = open_partition(3)?;
+    let recovery = open_partition(4)?;
     tools.check_no_hibernation(&windows.0)?;
     let used = Usage {
         efi,
@@ -489,7 +644,7 @@ pub fn capture(
     let win_size = rounded(tools.minimum(&windows.0)?)?.min(sizes[2]);
     let data_size = rounded(tools.minimum(&data.0)?)?.min(sizes[3]);
     let available = tools
-        .args("df", &["-B1", "--output=avail", path(&base)?])?
+        .args("df", &["-B1", "--output=avail", path(&workspace)?])?
         .lines()
         .find_map(|s| s.trim().parse::<u64>().ok())
         .ok_or("Cannot determine free storage")?;
@@ -510,9 +665,22 @@ pub fn capture(
         .and_then(|n| n.checked_add(used.recovery))
         .and_then(|n| n.checked_add(super::ALLOWANCE))
         .ok_or("Payload bound overflow")?;
-    super::check_storage(available, payload_bound, workspace_bound, 256 * ALIGNMENT)?;
-    let work = base.join(format!("work-{}", std::process::id()));
-    fs::create_dir(&work).map_err(|e| e.to_string())?;
+    if physical.is_some() {
+        let output_free = tools
+            .args("df", &["-B1", "--output=avail", path(&output)?])?
+            .lines()
+            .find_map(|s| s.trim().parse::<u64>().ok())
+            .ok_or("Cannot determine DATA space")?;
+        super::check_storage(output_free, payload_bound, 0, 256 * ALIGNMENT)?;
+        super::check_storage(available, 0, workspace_bound, 256 * ALIGNMENT)?;
+    } else {
+        super::check_storage(available, payload_bound, workspace_bound, 256 * ALIGNMENT)?;
+    }
+    let work = workspace.join(format!("osflash-work-{}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&work)
+        .map_err(|e| e.to_string())?;
     let work = Work(work);
     let mut peak = 0;
     progress("Optimizing Windows in private ext4 workspace");
@@ -525,7 +693,6 @@ pub fn capture(
         return Err("Temporary workspace exceeded its allocation bound".into());
     }
     progress(&format!("Workspace peak {peak} allocated bytes"));
-    let output = base.join("output");
     let catalog = output.join("OSImages");
     for dir in [&output, &catalog] {
         match fs::create_dir(dir) {
@@ -579,7 +746,7 @@ pub fn capture(
     let total =
         (input.efi_bytes + input.msr_bytes + sizes.windows_bytes + input.recovery_bytes) * 2;
     let mut last_update = started;
-    assemble::assemble(&source, &win_file, &raw, &input, &mut |bytes| {
+    let mut transfer = |bytes: u64| {
         processed = processed.saturating_add(bytes);
         let elapsed = started.elapsed().as_secs_f64().max(0.001);
         if last_update.elapsed().as_millis() >= 250 {
@@ -591,7 +758,12 @@ pub fn capture(
             last_update = std::time::Instant::now();
         }
         !cancel.load(Ordering::Relaxed)
-    })?;
+    };
+    if physical.is_some() {
+        assemble::assemble_from(disk, capacity, &win_file, &raw, &input, &mut transfer)?;
+    } else {
+        assemble::assemble(&source, &win_file, &raw, &input, &mut transfer)?;
+    }
     let mut raw_file = File::open(&raw).map_err(|e| e.to_string())?;
     let compact = Gpt::read(&mut raw_file, sizes.raw_bytes)?;
     let raw_sha = sha(&raw)?;
@@ -610,22 +782,44 @@ pub fn capture(
         alignment_bytes: ALIGNMENT,
         data_mode: DataMode::RestoreBackup,
         data_label: "Data".into(),
-        profiles: vec![
-            Profile {
-                name: "SmallFixture".into(),
-                minimum_disk_bytes: 1024 * ALIGNMENT,
-                preferred_windows_bytes: 256 * ALIGNMENT,
+        profiles: if physical.is_some() {
+            vec![Profile {
+                name: "Standard".into(),
+                minimum_disk_bytes: 1,
+                preferred_windows_bytes: sizes.windows_bytes,
                 minimum_windows_bytes: sizes.windows_bytes,
-                allow_smaller: true,
-            },
-            Profile {
-                name: "LargeFixture".into(),
-                minimum_disk_bytes: 10 * 1024 * ALIGNMENT,
-                preferred_windows_bytes: 512 * ALIGNMENT,
-                minimum_windows_bytes: sizes.windows_bytes,
-                allow_smaller: true,
-            },
-        ],
+                allow_smaller: false,
+            }]
+        } else {
+            vec![
+                Profile {
+                    name: if physical.is_some() {
+                        "Standard".into()
+                    } else {
+                        "SmallFixture".into()
+                    },
+                    minimum_disk_bytes: if physical.is_some() {
+                        1
+                    } else {
+                        1024 * ALIGNMENT
+                    },
+                    preferred_windows_bytes: if physical.is_some() {
+                        sizes.windows_bytes
+                    } else {
+                        256 * ALIGNMENT
+                    },
+                    minimum_windows_bytes: sizes.windows_bytes,
+                    allow_smaller: true,
+                },
+                Profile {
+                    name: "LargeFixture".into(),
+                    minimum_disk_bytes: 10 * 1024 * ALIGNMENT,
+                    preferred_windows_bytes: 512 * ALIGNMENT,
+                    minimum_windows_bytes: sizes.windows_bytes,
+                    allow_smaller: true,
+                },
+            ]
+        },
     };
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -633,7 +827,7 @@ pub fn capture(
         .as_secs();
     let facts = manifest::Facts {
         name: &name,
-        os: "Windows test fixture",
+        os: if physical.is_some() { name.stem() } else { "Windows test fixture" },
         created_unix_seconds: created,
         source_disk_bytes: capacity,
         raw_bytes: sizes.raw_bytes,
@@ -641,7 +835,10 @@ pub fn capture(
         gpt: &compact,
         policy: &policy,
         backup: Some(&backup),
-        storage_json: r#"{"supported":["sata"],"approved_pci_ids":[],"controller_drivers":{},"required_boot_drivers":[],"blocked_pci_ids":[]}"#,
+        storage_json: physical.as_ref().map_or(
+            r#"{"supported":["sata"],"approved_pci_ids":[],"controller_drivers":{},"required_boot_drivers":[],"blocked_pci_ids":[]}"#,
+            |p| p.storage_json.as_str(),
+        ),
     };
     fs::write(
         stage.path().join("manifest.json"),
@@ -679,7 +876,12 @@ pub fn capture(
         .collect::<Vec<_>>()
         .join(",");
     let report = format!(
-        r#"{{"status":"verified_virtual_fixture","source_bytes":{capacity},"used_bytes":{},"raw_bytes":{},"data_backup_bytes":{backup_bytes},"payload_bytes":{},"maximum_bytes":{},"sampled_peak_workspace_bytes":{peak},"workspace_bound_bytes":{workspace_bound},"raw_sha256":{},"data_sha256":{},"commands":[{commands}]}}"#,
+        r#"{{"status":"{}","source_bytes":{capacity},"used_bytes":{},"raw_bytes":{},"data_backup_bytes":{backup_bytes},"payload_bytes":{},"maximum_bytes":{},"sampled_peak_workspace_bytes":{peak},"workspace_bound_bytes":{workspace_bound},"raw_sha256":{},"data_sha256":{},"commands":[{commands}]}}"#,
+        if physical.is_some() {
+            "verified_physical_source"
+        } else {
+            "verified_virtual_fixture"
+        },
         input.used.efi
             + input.used.msr
             + input.used.windows

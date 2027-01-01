@@ -8,6 +8,27 @@ pub fn readonly_boot() -> bool {
     std::env::var_os("OSFLASH_READONLY_BOOT").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
+/// Capture may write to separate storage while the boot medium stays protected.
+pub fn check_capture_backing(
+    r: &dyn Runner,
+    nodes: &disk::Topology,
+    data: &Path,
+    work: &Path,
+) -> Result<(), String> {
+    if !readonly_boot() {
+        return Ok(());
+    }
+    let boot = disk::protected(r, nodes, &[Path::new("/")])?;
+    let destinations = disk::protected(r, nodes, &[data, work])?;
+    if boot.is_empty() || destinations.is_empty() || !boot.is_disjoint(&destinations) {
+        return Err(
+            "Capture output and workspace must be on storage separate from the protected boot disk"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn mount_info(
     r: &dyn Runner,
     path: &Path,

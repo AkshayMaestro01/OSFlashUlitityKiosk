@@ -31,6 +31,16 @@ pub fn capture_disposable(
 }
 
 #[cfg(target_os = "linux")]
+pub fn capture_physical(
+    disk: &crate::disk::Disk,
+    name: ImageName,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: &mut dyn FnMut(&str),
+) -> Result<std::path::PathBuf, String> {
+    virtual_capture::capture_physical(disk, name, cancel, progress)
+}
+
+#[cfg(target_os = "linux")]
 pub fn source_fat_used(file: &mut std::fs::File, offset: u64, bytes: u64) -> Result<u64, String> {
     virtual_capture::fat_used(file, offset, bytes)
 }
@@ -111,7 +121,17 @@ impl ImageName {
         format!("{}.img", self.0)
     }
     pub fn check_available(&self, catalog: &Path) -> Result<(), String> {
-        for entry in std::fs::read_dir(catalog).map_err(|e| format!("Image catalog: {e}"))? {
+        let entries = match std::fs::read_dir(catalog) {
+            Ok(entries) => entries,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && catalog.parent().is_some_and(Path::is_dir) =>
+            {
+                return Ok(())
+            }
+            Err(e) => return Err(format!("Image catalog: {e}")),
+        };
+        for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
             if entry.file_name().to_string_lossy().to_lowercase() == self.0.to_lowercase() {
                 return Err("An image with this name already exists".into());

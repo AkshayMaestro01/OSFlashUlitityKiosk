@@ -221,6 +221,14 @@ fn card_text_width() -> usize {
     (930 - 300) * SCALE / glyph_width
 }
 
+#[cfg(target_os = "linux")]
+pub fn creation_detail_lines(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .flat_map(|line| wrap_card_text(line, 50, usize::MAX))
+        .collect()
+}
+
 #[cfg(target_os = "windows")]
 pub fn render() -> Vec<u32> {
     render_state(0, &[], None, false, 0, None, "No image selected")
@@ -355,7 +363,11 @@ pub fn creation_wizard(step: usize, w: &crate::creation_wizard::Wizard) -> Vec<u
         7 | 8 => {
             c.mono(
                 if step == 7 {
-                    "Read-only source inspection"
+                    if !w.busy && !w.validation_passed() {
+                        "Source validation failed"
+                    } else {
+                        "Read-only source inspection"
+                    }
                 } else {
                     "Review image creation"
                 },
@@ -364,7 +376,8 @@ pub fn creation_wizard(step: usize, w: &crate::creation_wizard::Wizard) -> Vec<u
                 BLUE,
                 50,
             );
-            for (i, line) in w.lines.iter().skip(w.detail_offset).take(8).enumerate() {
+            let lines = creation_detail_lines(&w.lines);
+            for (i, line) in lines.iter().skip(w.detail_offset).take(8).enumerate() {
                 c.mono(line, 325, 375 + i as i32 * 25, MUTED, 55);
             }
             if step == 8 {
@@ -372,7 +385,7 @@ pub fn creation_wizard(step: usize, w: &crate::creation_wizard::Wizard) -> Vec<u
                     if w.is_fixture() {
                         "Disposable virtual disk only."
                     } else {
-                        "Physical capture disabled pending review."
+                        "Source remains read-only. Output goes to DATA."
                     },
                     325,
                     585,
@@ -395,12 +408,13 @@ pub fn creation_wizard(step: usize, w: &crate::creation_wizard::Wizard) -> Vec<u
                 BLUE,
                 55,
             );
-            for (i, line) in w.lines.iter().take(2).enumerate() {
-                c.mono(line, 325, 380 + i as i32 * 25, WHITE, 55);
+            for (i, line) in creation_detail_lines(&w.lines).iter().take(2).enumerate() {
+                c.mono(line, 325, 380 + i as i32 * 25, WHITE, 50);
             }
-            let start = w.log.len().saturating_sub(4 + w.detail_offset);
-            for (i, line) in w.log.iter().skip(start).take(4).enumerate() {
-                c.mono(line, 325, 435 + i as i32 * 23, MUTED, 55);
+            let log = creation_detail_lines(&w.log);
+            let start = log.len().saturating_sub(4 + w.detail_offset);
+            for (i, line) in log.iter().skip(start).take(4).enumerate() {
+                c.mono(line, 325, 435 + i as i32 * 23, MUTED, 50);
             }
             if let Some(started) = w.started {
                 c.mono(&w.free_storage, 325, 525, MUTED, 55);
@@ -422,7 +436,9 @@ pub fn creation_wizard(step: usize, w: &crate::creation_wizard::Wizard) -> Vec<u
             match step {
                 5 => "Configure Image",
                 6 => "Validate",
-                8 => "Create Test Image",
+                7 if !w.validation_passed() && !w.busy => "Retry validation",
+                8 if w.is_fixture() => "Create Test Image",
+                8 => "Create Image",
                 9 => "Cancel",
                 _ => "Review",
             },

@@ -90,9 +90,28 @@ pub fn assemble(
     input: &LayoutInput,
     progress: &mut dyn FnMut(u64) -> bool,
 ) -> Result<(), String> {
+    let source_file = regular(source)?;
+    let source_bytes = source_file.metadata().map_err(|e| e.to_string())?.len();
+    assemble_from(
+        source_file,
+        source_bytes,
+        optimized_windows,
+        output,
+        input,
+        progress,
+    )
+}
+
+/// The caller opens and verifies the source read-only before handing it over.
+pub(super) fn assemble_from(
+    mut source: File,
+    source_bytes: u64,
+    optimized_windows: &Path,
+    output: &Path,
+    input: &LayoutInput,
+    progress: &mut dyn FnMut(u64) -> bool,
+) -> Result<(), String> {
     let size = plan(input)?;
-    let mut source = regular(source)?;
-    let source_bytes = source.metadata().map_err(|e| e.to_string())?.len();
     let original = Gpt::read(&mut source, source_bytes)?;
     let types: Vec<_> = original.entries.iter().map(|e| e.type_bytes()).collect();
     if types != [EFI, MSR, BASIC, RECOVERY] && types != [EFI, MSR, BASIC, BASIC, RECOVERY] {
