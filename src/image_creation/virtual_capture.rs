@@ -114,7 +114,7 @@ impl Tools<'_> {
         }
         Ok(handle)
     }
-    fn ntfs_usage(&self, dev: &str, bytes: u64) -> Result<u64, String> {
+    fn ntfs_usage(&self, dev: &str, bytes: u64, unchanged_recovery: bool) -> Result<u64, String> {
         let info = self.args("ntfsinfo", &["-m", dev])?;
         let value = |key: &str| -> Result<u64, String> {
             info.lines()
@@ -128,7 +128,7 @@ impl Tools<'_> {
             .find_map(|s| s.trim().strip_prefix("Volume Flags:"))
             .ok_or("Missing NTFS flags")?
             .trim();
-        if flags != "0x0000" {
+        if flags != "0x0000" && !(unchanged_recovery && flags == "0x0080") {
             return Err(format!("Unsafe NTFS flags {flags}"));
         }
         let cluster = value("Cluster Size:")?;
@@ -411,9 +411,9 @@ pub fn preview(base: &Path, cancel: Arc<AtomicBool>) -> Result<Vec<String>, Stri
     let used = Usage {
         efi,
         msr: sizes[1],
-        windows: tools.ntfs_usage(&win.0, sizes[2])?,
-        data: tools.ntfs_usage(&data.0, sizes[3])?,
-        recovery: tools.ntfs_usage(&recovery.0, sizes[4])?,
+        windows: tools.ntfs_usage(&win.0, sizes[2], false)?,
+        data: tools.ntfs_usage(&data.0, sizes[3], false)?,
+        recovery: tools.ntfs_usage(&recovery.0, sizes[4], true)?,
     };
     let win_min = rounded(tools.minimum(&win.0)?)?.min(sizes[2]);
     let bound = used
@@ -637,9 +637,9 @@ fn capture_inner(
     let used = Usage {
         efi,
         msr: sizes[1],
-        windows: tools.ntfs_usage(&windows.0, sizes[2])?,
-        data: tools.ntfs_usage(&data.0, sizes[3])?,
-        recovery: tools.ntfs_usage(&recovery.0, sizes[4])?,
+        windows: tools.ntfs_usage(&windows.0, sizes[2], false)?,
+        data: tools.ntfs_usage(&data.0, sizes[3], false)?,
+        recovery: tools.ntfs_usage(&recovery.0, sizes[4], true)?,
     };
     let win_size = rounded(tools.minimum(&windows.0)?)?.min(sizes[2]);
     let data_size = rounded(tools.minimum(&data.0)?)?.min(sizes[3]);

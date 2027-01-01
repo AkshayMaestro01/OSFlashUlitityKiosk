@@ -347,9 +347,9 @@ fn inspect(
         parts[0].0.checked_mul(512).ok_or("Offset overflow")?,
         parts[0].1,
     )?;
-    let windows = ntfs_info(&runner, node_at(2)?, parts[2].1, true)?;
+    let windows = ntfs_info(&runner, node_at(2)?, parts[2].1, true, false)?;
     let data = if parts.len() == 5 {
-        Some(ntfs_info(&runner, node_at(3)?, parts[3].1, false)?)
+        Some(ntfs_info(&runner, node_at(3)?, parts[3].1, false, false)?)
     } else {
         None
     };
@@ -359,6 +359,7 @@ fn inspect(
         node_at(recovery_index)?,
         parts[recovery_index].1,
         false,
+        true,
     )?;
     let win_min = windows
         .1
@@ -538,6 +539,7 @@ fn ntfs_info(
     node: &disk::Node,
     bytes: u64,
     windows: bool,
+    unchanged_recovery: bool,
 ) -> Result<(u64, u64), String> {
     if !node.fs.eq_ignore_ascii_case("ntfs") {
         return Err("Expected NTFS filesystem".into());
@@ -557,8 +559,20 @@ fn ntfs_info(
         .find_map(|s| s.trim().strip_prefix("Volume Flags:"))
         .and_then(|s| s.split_whitespace().next())
         .ok_or("Cannot read NTFS flags")?;
-    if flags != "0x0000" {
-        return Err("NTFS is dirty. Run CHKDSK and fully shut down Windows.".into());
+    // Recovery is copied byte-for-byte and is never resized. Some Windows
+    // recovery volumes carry 0x0080, whose meaning is not established.
+    if flags != "0x0000" && !(unchanged_recovery && flags == "0x0080") {
+        return Err(format!(
+            "{}: NTFS volume flags {flags}. {}",
+            node.disk.path,
+            if u16::from_str_radix(flags.trim_start_matches("0x"), 16)
+                .is_ok_and(|bits| bits & 1 != 0)
+            {
+                "Dirty bit set. Check the volume in Windows and fully shut down."
+            } else {
+                "Nonzero flags require review before resizing."
+            }
+        ));
     }
     let number = |key: &str| -> Result<u64, String> {
         info.lines()
@@ -594,18 +608,22 @@ fn ntfs_info(
             return Err("Windows boot loader not found".into());
         }
     }
-    let resize = checked(
-        r,
-        "ntfsresize",
-        &["--info", "--no-progress-bar", &node.disk.path],
-        3600,
-    )?;
-    let minimum = resize
-        .lines()
-        .find_map(|s| s.trim().strip_prefix("You might resize at "))
-        .and_then(|s| s.split_whitespace().next())
-        .and_then(|s| s.parse().ok())
-        .ok_or("Missing NTFS resize minimum")?;
+    let minimum = if unchanged_recovery {
+        bytes
+    } else {
+        let resize = checked(
+            r,
+            "ntfsresize",
+            &["--info", "--no-progress-bar", &node.disk.path],
+            3600,
+        )?;
+        resize
+            .lines()
+            .find_map(|s| s.trim().strip_prefix("You might resize at "))
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse().ok())
+            .ok_or("Missing NTFS resize minimum")?
+    };
     let volume = total.checked_mul(cluster).ok_or("NTFS size overflow")?;
     let used = (total - free)
         .checked_mul(cluster)
