@@ -5,7 +5,10 @@ SCALE = 3  # Keep in sync with src/ui.rs.
 items = {
  'header': ('OS Flash Utility', 21, True),
  'title': ('OS Flash Utility', 42, True),
- 'subtitle': ('Install an operating system on this Machine.', 21, False),
+ 'subtitle': ('Install or Backup Operating System', 21, False),
+ 'create-source': ('Select Source Disk', 19, False),
+ 'create-configure': ('Configure Image', 19, False),
+ 'create-verify': ('Create and Verify', 19, False),
  'step1': ('Select image', 19, True),
  'step2': ('Flash system', 19, False),
  'choose': ('Choose disk to flash', 19, False),

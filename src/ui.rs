@@ -283,17 +283,13 @@ pub fn creation_wizard(step: usize, w: &crate::creation_wizard::Wizard) -> Vec<u
     let mut c = Canvas {
         pixels: base_pixels().to_vec(),
     };
-    let titles = [
-        "Select Source Disk",
-        "Configure Image",
-        "Validate",
-        "Create and Verify",
+    let labels: [&[u8]; 4] = [
+        include_bytes!("../assets/create-source.alpha"),
+        include_bytes!("../assets/create-configure.alpha"),
+        include_bytes!("../assets/validate.alpha"),
+        include_bytes!("../assets/create-verify.alpha"),
     ];
-    c.mono("Create OS Image", 300, 250, BLUE, 35);
-    for (i, title) in titles.iter().enumerate() {
-        let x = 300 + i as i32 * 155;
-        c.mono(title, x, 285, if step == i + 5 { WHITE } else { MUTED }, 18);
-    }
+    step_indicator(&mut c, step.saturating_sub(5).min(3), labels);
     c.outline(300.0, 330.0, 600.0, 290.0, 14.0, 2.0, 0x396a98, CARD);
     match step {
         5 => {
@@ -554,42 +550,13 @@ fn render_state(
     let mut c = Canvas {
         pixels: base_pixels().to_vec(),
     };
-    let positions = [315.0, 505.0, 695.0, 885.0];
-    let numbers: [&[u8]; 4] = [
-        include_bytes!("../assets/one.alpha"),
-        include_bytes!("../assets/two.alpha"),
-        include_bytes!("../assets/three.alpha"),
-        include_bytes!("../assets/four.alpha"),
-    ];
     let labels: [&[u8]; 4] = [
         include_bytes!("../assets/step1.alpha"),
         include_bytes!("../assets/choose.alpha"),
         include_bytes!("../assets/validate.alpha"),
         include_bytes!("../assets/flash.alpha"),
     ];
-    c.line(315.0, 270.0, 885.0, 270.0, 2.5, 0x345a81);
-    c.line(315.0, 270.0, positions[step.min(3)], 270.0, 2.5, BLUE);
-    for i in 0..4 {
-        let x = positions[i];
-        c.outline(
-            x - 18.0,
-            252.0,
-            36.0,
-            36.0,
-            18.0,
-            2.0,
-            0x527ba6,
-            if i <= step { 0x008ef0 } else { CARD },
-        );
-        c.text(numbers[i], x as i32, 260, WHITE, true);
-        c.text(
-            labels[i],
-            x as i32,
-            297,
-            if i == step { BLUE } else { MUTED },
-            true,
-        );
-    }
+    step_indicator(&mut c, step.min(3), labels);
     match step {
         0 => {
             c.outline(350.0, 400.0, 500.0, 150.0, 16.0, 2.0, BLUE, 0x102d50);
@@ -820,6 +787,39 @@ fn render_state(
         c.line(234.0, 676.0, 241.0, 683.0, 2.5, WHITE);
     }
     c.pixels
+}
+
+fn step_indicator(c: &mut Canvas, step: usize, labels: [&[u8]; 4]) {
+    let positions = [315.0, 505.0, 695.0, 885.0];
+    let numbers: [&[u8]; 4] = [
+        include_bytes!("../assets/one.alpha"),
+        include_bytes!("../assets/two.alpha"),
+        include_bytes!("../assets/three.alpha"),
+        include_bytes!("../assets/four.alpha"),
+    ];
+    c.line(315.0, 270.0, 885.0, 270.0, 2.5, 0x345a81);
+    c.line(315.0, 270.0, positions[step.min(3)], 270.0, 2.5, BLUE);
+    for i in 0..4 {
+        let x = positions[i];
+        c.outline(
+            x - 18.0,
+            252.0,
+            36.0,
+            36.0,
+            18.0,
+            2.0,
+            0x527ba6,
+            if i <= step { 0x008ef0 } else { CARD },
+        );
+        c.text(numbers[i], x as i32, 260, WHITE, true);
+        c.text(
+            labels[i],
+            x as i32,
+            297,
+            if i == step { BLUE } else { MUTED },
+            true,
+        );
+    }
 }
 
 // The header, background and frame are identical across all UI states.
