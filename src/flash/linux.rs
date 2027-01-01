@@ -176,6 +176,9 @@ impl Linux {
             DataMode::CreateEmpty => tools.push("mkfs.ntfs"),
             DataMode::RestoreBackup => tools.push("ntfsclone"),
         }
+        if image.windows_backup.is_some() && !tools.contains(&"ntfsclone") {
+            tools.push("ntfsclone");
+        }
         for tool in tools {
             if !std::env::var_os("PATH")
                 .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
@@ -997,6 +1000,28 @@ impl Backend for Linux {
             Stage::ExpandingWindows => {
                 let path = self.role_path(Role::Windows)?;
                 let size = self.plan.planned_windows_bytes;
+                if let Some(win) = &self.image.windows_backup {
+                    if size < win.minimum_partition_bytes {
+                        return Err("Windows target is smaller than the captured filesystem".into());
+                    }
+                    let src = image_catalog::checked_file(&self.image, &win.filename, win.bytes)?;
+                    self.guard()?;
+                    self.role_path(Role::Windows)?;
+                    self.cmd(
+                        "ntfsclone",
+                        vec![
+                            "--restore-image".into(),
+                            "--overwrite".into(),
+                            path.clone(),
+                            src.display().to_string(),
+                        ],
+                    )?;
+                    self.sync()?;
+                    if self.ntfs_geometry(&path, size, true).is_ok() {
+                        self.cmd("ntfsinfo", vec!["-m".into(), path])?;
+                        return Ok(());
+                    }
+                }
                 self.ntfs_geometry(&path, size, false)?;
                 let info = self.cmd("ntfsinfo", vec!["-m".into(), path.clone()]);
                 let scheduled = match info {
@@ -1072,6 +1097,13 @@ impl Backend for Linux {
                             ],
                         )?;
                         self.ntfs_geometry(&path, self.plan.planned_data_bytes, false)?;
+                        if self
+                            .ntfs_geometry(&path, self.plan.planned_data_bytes, true)
+                            .is_ok()
+                        {
+                            self.sync()?;
+                            return Ok(());
+                        }
                         self.cmd(
                             "ntfsresize",
                             vec![

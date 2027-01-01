@@ -17,6 +17,7 @@ pub struct Facts<'a> {
     pub gpt: &'a Gpt,
     pub policy: &'a Policy,
     pub backup: Option<&'a Backup>,
+    pub windows_backup: Option<&'a Backup>,
     // Must be generated from the operator-approved storage policy.
     pub storage_json: &'a str,
 }
@@ -62,7 +63,7 @@ pub fn generate(f: &Facts<'_>) -> Result<String, String> {
         r#"{{"name":{},"minimum_disk_bytes":{},"preferred_windows_bytes":{},"minimum_windows_bytes":{},"allow_smaller":{}}}"#,
         quote(&p.name), p.minimum_disk_bytes, p.preferred_windows_bytes, p.minimum_windows_bytes, p.allow_smaller
     )).collect::<Vec<_>>().join(",");
-    let backup = match f.backup {
+    let encode_backup = |backup: Option<&Backup>| match backup {
         Some(b) => format!(
             r#"{{"filename":{},"format":"NTFSCLONE","size_bytes":{},"minimum_partition_bytes":{},"sha256":{}}}"#,
             quote(&b.filename),
@@ -72,17 +73,20 @@ pub fn generate(f: &Facts<'_>) -> Result<String, String> {
         ),
         None => "null".into(),
     };
+    let backup = encode_backup(f.backup);
+    let windows_backup = encode_backup(f.windows_backup);
     Ok(format!(
         r#"{{
-      "schema_version":2,"os":{},"architecture":"x86_64","boot_mode":"UEFI",
+      "schema_version":{},"os":{},"architecture":"x86_64","boot_mode":"UEFI",
       "partition_table":"GPT","logical_sector_size":512,
       "image":{{"filename":{},"format":"RAW","size_bytes":{},"sha256":{}}},
       "partitions":[{}],
       "planning":{{"alignment_bytes":1048576,"partition_policy":"EFI_MSR_WINDOWS_DATA_RECOVERY",
         "allocation_profiles":[{}],"data":{{"mode":{},"filesystem":"NTFS","label":{},"minimum_partition_bytes":{}}}}},
-      "storage":{},"data_backup":{},
+      "storage":{},"data_backup":{},"windows_backup":{},
       "creation":{{"created_unix_seconds":{},"source_disk_bytes":{},"tool_version":{}}}
     }}"#,
+        if f.windows_backup.is_some() { 3 } else { 2 },
         quote(f.os),
         quote(&f.name.filename()),
         f.raw_bytes,
@@ -94,6 +98,7 @@ pub fn generate(f: &Facts<'_>) -> Result<String, String> {
         f.policy.data_min_bytes,
         f.storage_json,
         backup,
+        windows_backup,
         f.created_unix_seconds,
         f.source_disk_bytes,
         quote(env!("CARGO_PKG_VERSION"))
@@ -136,6 +141,7 @@ mod tests {
             gpt: &gpt,
             policy: &policy,
             backup: None,
+            windows_backup: None,
             storage_json: r#"{"supported":["sata"],"approved_pci_ids":[],"controller_drivers":{},"required_boot_drivers":[],"blocked_pci_ids":[]}"#,
         };
         let manifest = generate(&facts).unwrap();
@@ -152,6 +158,28 @@ mod tests {
             .unwrap()
             .check_available(&root.join("OSImages"))
             .is_err());
+        let carrier = Gpt::fixture(&[[1; 16], [2; 16], [3; 16], [4; 16]], &[M, M, M, M]);
+        let direct_policy = Policy {
+            windows_start: carrier.entries[2].start(),
+            source_windows_bytes: M,
+            schema_version: 3,
+            ..policy.clone()
+        };
+        let windows = Backup {
+            filename: "windows.ntfsclone".into(),
+            bytes: M,
+            sha: Some("b".repeat(64)),
+            minimum_partition_bytes: 2 * M,
+        };
+        let direct = Facts {
+            gpt: &carrier,
+            policy: &direct_policy,
+            windows_backup: Some(&windows),
+            ..facts
+        };
+        std::fs::write(dir.join("manifest.json"), generate(&direct).unwrap()).unwrap();
+        let image = crate::image_catalog::load_named(&root, name.stem()).unwrap();
+        assert_eq!(image.windows_backup.unwrap().minimum_partition_bytes, 2 * M);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

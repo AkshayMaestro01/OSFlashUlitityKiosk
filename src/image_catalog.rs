@@ -17,6 +17,7 @@ pub struct Image {
     pub raw_bytes: u64,
     pub raw_sha: Option<String>,
     pub backup: Option<Backup>,
+    pub windows_backup: Option<Backup>,
     pub partitions: Vec<Partition>,
     pub guids: Vec<String>,
     pub policy: Policy,
@@ -113,7 +114,7 @@ pub fn load_named(root: &Path, name: &str) -> Result<Image, String> {
     let text = std::fs::read_to_string(manifest).map_err(|e| e.to_string())?;
     let v = json::parse(&text)?;
     let version = number(&v, "schema_version")?;
-    if !matches!(version, 1 | 2) {
+    if !matches!(version, 1..=3) {
         return Err("unsupported manifest schema".into());
     }
     let raw = v.get("image");
@@ -239,6 +240,29 @@ pub fn load_named(root: &Path, name: &str) -> Result<Image, String> {
             label,
         )
     };
+    let windows_backup = match v.get("windows_backup") {
+        Value::Null => None,
+        w if version == 3 && string(w, "format")? == "NTFSCLONE" => {
+            let b = Backup {
+                filename: filename(string(w, "filename")?)?,
+                bytes: number(w, "size_bytes")?,
+                sha: checksum(w)?,
+                minimum_partition_bytes: number(w, "minimum_partition_bytes")?,
+            };
+            if b.bytes == 0
+                || b.minimum_partition_bytes == 0
+                || b.sha.is_none()
+                || !b.minimum_partition_bytes.is_multiple_of(1048576)
+            {
+                return Err("invalid Windows backup".into());
+            }
+            Some(b)
+        }
+        _ => return Err("unsupported Windows backup".into()),
+    };
+    if version == 3 && windows_backup.is_none() {
+        return Err("Schema 3 requires a Windows NTFSCLONE backup".into());
+    }
     let backup = if data_mode == DataMode::RestoreBackup {
         if string(backup_value, "format")? != "NTFSCLONE" {
             return Err("unsupported backup format".into());
@@ -270,6 +294,19 @@ pub fn load_named(root: &Path, name: &str) -> Result<Image, String> {
         data_mode,
         data_label,
     };
+    if let Some(win) = &windows_backup {
+        if policy
+            .profiles
+            .iter()
+            .any(|p| p.minimum_windows_bytes < win.minimum_partition_bytes)
+            || policy.source_windows_bytes != 1048576
+        {
+            return Err(
+                "Windows clone requires a 1 MiB placeholder and sufficient allocation profiles"
+                    .into(),
+            );
+        }
+    }
     partition_plan::validate_policy(&policy, 512)?;
     let raw_bytes = number(raw, "size_bytes")?;
     if !raw_bytes.is_multiple_of(512) {
@@ -297,6 +334,7 @@ pub fn load_named(root: &Path, name: &str) -> Result<Image, String> {
         raw_bytes,
         raw_sha: checksum(raw)?,
         backup,
+        windows_backup,
         policy,
         partitions,
         guids,

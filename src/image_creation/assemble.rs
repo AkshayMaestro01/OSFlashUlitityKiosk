@@ -81,6 +81,81 @@ fn hash_range(
     Ok(hash.finalize().into())
 }
 
+/// Build a small GPT carrier for a direct NTFSCLONE capture. The Windows
+/// partition is a placeholder and must be restored from its separately hashed
+/// clone before the target is considered usable.
+pub(super) fn direct_carrier(
+    source: &mut File,
+    original: &Gpt,
+    output: &Path,
+    progress: &mut dyn FnMut(u64) -> bool,
+) -> Result<u64, String> {
+    if original.entries.len() != 5
+        || original
+            .entries
+            .iter()
+            .map(|e| e.type_bytes())
+            .collect::<Vec<_>>()
+            != [EFI, MSR, BASIC, BASIC, RECOVERY]
+    {
+        return Err("Unsupported direct capture layout".into());
+    }
+    let e = &original.entries;
+    let align = |n: u64| {
+        n.checked_add(super::ALIGNMENT - 1)
+            .map(|v| v / super::ALIGNMENT * super::ALIGNMENT)
+            .ok_or("Layout overflow")
+    };
+    let efi = super::ALIGNMENT;
+    let msr = align(efi.checked_add(e[0].size()?).ok_or("Layout overflow")?)?;
+    let win = align(msr.checked_add(e[1].size()?).ok_or("Layout overflow")?)?;
+    let recovery = win.checked_add(super::ALIGNMENT).ok_or("Layout overflow")?;
+    let total = align(
+        recovery
+            .checked_add(e[4].size()?)
+            .and_then(|n| n.checked_add(33 * 512))
+            .ok_or("Layout overflow")?,
+    )?;
+    let gpt = Gpt {
+        disk_guid: original.disk_guid,
+        entries: vec![
+            e[0].relocate(efi, e[0].size()?)?,
+            e[1].relocate(msr, e[1].size()?)?,
+            e[2].relocate(win, super::ALIGNMENT)?,
+            e[4].relocate(recovery, e[4].size()?)?,
+        ],
+    };
+    let mut out = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .map_err(|e| e.to_string())?;
+    out.set_len(total).map_err(|e| e.to_string())?;
+    gpt.write(&mut out, total)?;
+    let mut hashes = Vec::new();
+    for (index, offset) in [(0, efi), (1, msr), (4, recovery)] {
+        let size = e[index].size()?;
+        let hash = copy_hash(
+            source,
+            e[index].start().checked_mul(512).ok_or("Offset overflow")?,
+            &mut out,
+            offset,
+            size,
+            progress,
+        )?;
+        hashes.push((offset, size, hash));
+    }
+    out.sync_all().map_err(|e| e.to_string())?;
+    Gpt::read(&mut out, total)?;
+    for (offset, size, hash) in hashes {
+        if hash_range(&mut out, offset, size, progress)? != hash {
+            return Err("System partition readback mismatch".into());
+        }
+    }
+    Ok(total)
+}
+
 /// The destination must not exist. Caller owns staging and must separately
 /// verify any Data backup and the prepared NTFS filesystem before publication.
 pub fn assemble(
@@ -208,6 +283,34 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn direct_carrier_preserves_system_partitions_and_uses_placeholder() {
+        let dir = Temp(std::env::temp_dir().join(format!(
+            "osflash-direct-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir(&dir.0).unwrap();
+        let source_path = dir.0.join("source.img");
+        let mut source = File::create(&source_path).unwrap();
+        source.set_len(20 * M).unwrap();
+        let original = Gpt::fixture(
+            &[EFI, MSR, BASIC, BASIC, RECOVERY],
+            &[M, M, 4 * M, 2 * M, M],
+        );
+        original.write(&mut source, 20 * M).unwrap();
+        drop(source);
+        let mut source = File::open(&source_path).unwrap();
+        let output = dir.0.join("carrier.img");
+        let size = direct_carrier(&mut source, &original, &output, &mut |_| true).unwrap();
+        let mut out = File::open(output).unwrap();
+        let gpt = Gpt::read(&mut out, size).unwrap();
+        assert_eq!(gpt.entries.len(), 4);
+        assert_eq!(gpt.entries[2].size().unwrap(), M);
+        assert_eq!(gpt.entries[3].size().unwrap(), M);
+        assert!(size < 20 * M);
     }
 
     #[test]

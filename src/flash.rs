@@ -43,6 +43,7 @@ pub struct SourceStamp {
     manifest: Vec<u8>,
     raw: FileStamp,
     backup: Option<FileStamp>,
+    windows_backup: Option<FileStamp>,
 }
 impl SourceStamp {
     pub fn capture(image: &Image) -> Result<Self, String> {
@@ -58,10 +59,16 @@ impl SourceStamp {
             .as_ref()
             .map(|b| FileStamp::read(&image_catalog::checked_file(image, &b.filename, b.bytes)?))
             .transpose()?;
+        let windows_backup = image
+            .windows_backup
+            .as_ref()
+            .map(|b| FileStamp::read(&image_catalog::checked_file(image, &b.filename, b.bytes)?))
+            .transpose()?;
         Ok(Self {
             manifest,
             raw,
             backup,
+            windows_backup,
         })
     }
 }
@@ -627,5 +634,6 @@ pub(crate) fn test_stamp(n: u8) -> SourceStamp {
         manifest: vec![n],
         raw: file,
         backup: None,
+        windows_backup: None,
     }
 }

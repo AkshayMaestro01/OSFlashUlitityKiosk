@@ -183,6 +183,8 @@ impl Wizard {
         thread::spawn(move || {
             let result = if let Some(base) = fixture {
                 crate::image_creation::preview_disposable(&base, cancel)
+            } else if !optimized_capture() {
+                crate::image_creation::preview_direct(&disk, cancel)
             } else {
                 inspect(&disk, cancel, &|message| {
                     let _ = tx.send(Update::Progress(message.into()));
@@ -227,9 +229,13 @@ impl Wizard {
             let result = if let Some(base) = fixture {
                 crate::image_creation::capture_disposable(&base, name, cancel, &mut progress)
             } else if let Some(disk) = selected {
-                inspect(&disk, cancel.clone(), &progress).and_then(|_| {
-                    crate::image_creation::capture_physical(&disk, name, cancel, &mut progress)
-                })
+                if !optimized_capture() {
+                    crate::image_creation::capture_direct(&disk, name, cancel, &mut progress)
+                } else {
+                    inspect(&disk, cancel.clone(), &progress).and_then(|_| {
+                        crate::image_creation::capture_physical(&disk, name, cancel, &mut progress)
+                    })
+                }
             } else {
                 Err("No source disk selected".into())
             };
@@ -273,6 +279,10 @@ impl Wizard {
             }
         }
     }
+}
+
+fn optimized_capture() -> bool {
+    std::env::var_os("OSFLASH_OPTIMIZED_CAPTURE").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
 fn inspect(

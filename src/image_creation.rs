@@ -1,11 +1,16 @@
 use std::path::Path;
 
 mod assemble;
+#[cfg(target_os = "linux")]
+mod direct;
 mod gpt;
 mod manifest;
 mod staging;
 #[cfg(target_os = "linux")]
 mod virtual_capture;
+
+#[cfg(target_os = "linux")]
+pub use direct::{capture as capture_direct, preview as preview_direct};
 
 #[cfg(target_os = "linux")]
 pub fn preview_disposable(

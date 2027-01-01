@@ -835,6 +835,7 @@ fn capture_inner(
         gpt: &compact,
         policy: &policy,
         backup: Some(&backup),
+        windows_backup: None,
         storage_json: physical.as_ref().map_or(
             r#"{"supported":["sata"],"approved_pci_ids":[],"controller_drivers":{},"required_boot_drivers":[],"blocked_pci_ids":[]}"#,
             |p| p.storage_json.as_str(),

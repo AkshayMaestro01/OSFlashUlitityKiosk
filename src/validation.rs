@@ -1187,6 +1187,19 @@ pub fn run(
             .backup
             .as_ref()
             .map(|b| image_catalog::checked_file(&image, &b.filename, b.bytes));
+        if let Some(win) = &image.windows_backup {
+            s.check(
+                "windows-clone",
+                "Windows backup SHA-256",
+                "Source",
+                true,
+                "verified Windows NTFSCLONE",
+                || {
+                    let path = image_catalog::checked_file(&image, &win.filename, win.bytes)?;
+                    checksum(r, &path, win.sha.as_deref())
+                },
+            );
+        }
         s.check(
             "raw-file",
             "RAW image size and readability",
